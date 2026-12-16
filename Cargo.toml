@@ -1,0 +1,17 @@
+[package]
+name = "vue"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A minimal Wayland PDF viewer in Rust with built-in SyncTeX support"
+
+[dependencies]
+fontdue = "0.9"
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

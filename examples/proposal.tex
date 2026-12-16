@@ -1,0 +1,134 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+\title{\textbf{Sample Research Proposal: Fast Verified Verification}}
+\author{Test Author}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This two-page sample document exercises graphics, vector diagrams, plots, tables,
+and equations so you can test \texttt{vue} rendering, zooming, dark mode, search,
+and bidirectional SyncTeX with \texttt{vmacs}.
+\end{abstract}
+
+\section{Overview and Architecture}
+
+Try editing this sentence in \texttt{vmacs}, pressing \texttt{C-c C-c} to compile,
+and watching \texttt{vue} auto-reload and highlight this exact line. You can also
+\texttt{Ctrl+Click} any paragraph, equation, or caption in \texttt{vue} to jump
+straight back to its line in \texttt{vmacs}.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    node distance=1.6cm,
+    box/.style={rectangle, rounded corners=4pt, draw=blue!60!black, fill=blue!8,
+                thick, minimum width=2.4cm, minimum height=1.0cm, align=center},
+    arrow/.style={-{Stealth[length=6pt]}, thick, draw=black!75}
+]
+    \node[box] (src) {\textbf{vmacs}\\(\texttt{.tex} source)};
+    \node[box, right=of src] (tex) {\textbf{pdflatex}\\(\texttt{-synctex=1})};
+    \node[box, right=of tex] (pdf) {\textbf{vue}\\(Wayland viewer)};
+
+    \draw[arrow] (src) -- node[above, font=\small] {compile} (tex);
+    \draw[arrow] (tex) -- node[above, font=\small] {PDF + SyncTeX} (pdf);
+    \draw[arrow, bend left=28, draw=teal!70!black] (pdf.south) to
+        node[below, font=\small, text=teal!70!black] {\texttt{Ctrl+Click} (inverse search)} (src.south);
+\end{tikzpicture}
+\caption{Bidirectional SyncTeX workflow between \texttt{vmacs} and \texttt{vue}.}
+\label{fig:arch}
+\end{figure}
+
+\section{Mathematical Formulation}
+
+Given a transition system $\mathcal{T} = (S, I, R)$ and safety property $P$, we seek
+an inductive invariant $\phi$ satisfying:
+\begin{equation}
+    I(x) \implies \phi(x), \qquad
+    \phi(x) \land R(x, x') \implies \phi(x'), \qquad
+    \phi(x) \implies P(x).
+\end{equation}
+For continuous robustness over a perturbation ball $B_\epsilon(x_0)$, we bound
+\begin{equation}
+    \max_{x \in B_\epsilon(x_0)} \| f(x) - f(x_0) \|_2
+    \;\le\; \int_0^1 \| J_f(x_0 + t(x - x_0)) \|_2 \, \|x - x_0\|_2 \, dt.
+\end{equation}
+
+\newpage
+
+\section{Experimental Results and Figures}
+
+Figure~\ref{fig:plots} combines a \texttt{pgfplots} scaling chart with a raster PNG
+heatmap loaded via \verb|\includegraphics|. Press \texttt{+} / \texttt{-} or
+\texttt{Ctrl+Wheel} in \texttt{vue} to check crispness when zooming in, and
+\texttt{i} to toggle dark/inverted mode.
+
+\begin{figure}[h]
+\centering
+\begin{minipage}[b]{0.48\linewidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=\linewidth,
+    height=5.0cm,
+    xlabel={Problem size $n$},
+    ylabel={Runtime (s)},
+    grid=major,
+    legend pos=north west,
+    legend style={font=\scriptsize}
+]
+\addplot[color=blue!75!black, mark=*, thick] coordinates {
+    (10,0.12) (20,0.28) (40,0.65) (80,1.42) (160,3.10)
+};
+\addlegendentry{Proposed}
+\addplot[color=red!75!black, mark=square*, thick, dashed] coordinates {
+    (10,0.18) (20,0.55) (40,1.90) (80,6.40) (160,21.5)
+};
+\addlegendentry{Baseline}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.48\linewidth}
+\centering
+\includegraphics[width=\linewidth]{heatmap.png}
+\end{minipage}
+\caption{Left: scaling comparison (\texttt{pgfplots}). Right: embedded raster heatmap (\texttt{heatmap.png}).}
+\label{fig:plots}
+\end{figure}
+
+\section{Summary Table}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Benchmark} & \textbf{Baseline (s)} & \textbf{Proposed (s)} & \textbf{Speedup} \\
+\midrule
+Network A (10k vars)  &  14.2 &  1.8 & $7.9\times$ \\
+Network B (50k vars)  &  89.6 &  6.4 & $14.0\times$ \\
+Control C (nonlinear) & 214.0 & 19.5 & $11.0\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Sample benchmark comparison table.}
+\label{tab:bench}
+\end{table}
+
+\section{Try Searching and Syncing Here}
+
+This final paragraph on page 2 is a good target to test forward search from
+\texttt{vmacs} (\texttt{C-c C-v} with the cursor here) and text search in
+\texttt{vue} (\texttt{/} or \texttt{C-s}, then type \texttt{Speedup}).
+
+\end{document}

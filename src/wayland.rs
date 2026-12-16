@@ -1,0 +1,2541 @@
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop, event_created_child};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+    zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+use crate::ipc::{IpcCommand, IpcServer, send_to_vmacs};
+use crate::pdf::{PdfDoc, join_selected_words};
+use crate::render::{
+    CsdButton, CsdLayout, CsdStyle, DesktopUi, MenuAction, MenuLayout, MenuView, PAGE_BG_DARK,
+    PAGE_BG_LIGHT, ShmMemory, Theme, UiFont, blend_rect, blit_page, detect_color_scheme,
+    detect_desktop_ui, draw_csd, draw_menu, fill_rect, theme_for_scheme,
+};
+use crate::synctex::{ForwardResult, SyncTex};
+use crate::xkb::{KEY_NO_SYMBOL, Keysym, MOD_ALT, MOD_CTRL, MOD_SHIFT, Xkb, keys, keysym_to_char};
+
+const CSD_RESIZE_GRAB: i32 = 6;
+const DOUBLE_CLICK_MS: u128 = 400;
+const STATUS_BAR_H: i32 = 24;
+const HIGHLIGHT_MS: u128 = 1800;
+const RESIZE_DEBOUNCE_MS: u128 = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorShape {
+    Default,
+    Text,
+    ResizeN,
+    ResizeS,
+    ResizeE,
+    ResizeW,
+    ResizeNW,
+    ResizeNE,
+    ResizeSW,
+    ResizeSE,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextSelection {
+    page: usize,
+    anchor: usize,
+    focus: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitZone {
+    Client,
+    Titlebar,
+    Button(CsdButton),
+    Resize(xdg_toplevel::ResizeEdge),
+}
+
+#[derive(Clone, Copy)]
+struct PageBox {
+    page: usize, // 1-based
+    top_y: i32,  // physical px from top of virtual document
+    w: usize,
+    h: usize,
+    dpi: u32,
+}
+
+struct RepeatState {
+    delay_ms: i32,
+    interval_ms: i32,
+    timeout_ms: i32,
+    last_tick: Instant,
+    key: u32,
+    sym: Keysym,
+    ch: Option<char>,
+}
+
+impl Default for RepeatState {
+    fn default() -> Self {
+        Self {
+            delay_ms: -1,
+            interval_ms: -1,
+            timeout_ms: -1,
+            last_tick: Instant::now(),
+            key: 0,
+            sym: KEY_NO_SYMBOL,
+            ch: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FitMode {
+    Width,
+    Page,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptMode {
+    None,
+    Search,
+    GotoPage,
+}
+
+struct BufferSlot {
+    wl_buf: Option<wl_buffer::WlBuffer>,
+    mem: Option<ShmMemory>,
+    width: usize,
+    height: usize,
+    busy: bool,
+}
+
+impl BufferSlot {
+    fn empty() -> Self {
+        Self {
+            wl_buf: None,
+            mem: None,
+            width: 0,
+            height: 0,
+            busy: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(b) = self.wl_buf.take() {
+            b.destroy();
+        }
+        self.mem = None;
+        self.width = 0;
+        self.height = 0;
+    }
+}
+
+struct SyncHighlight {
+    rect: ForwardResult,
+    started: Instant,
+}
+
+pub struct ViewerConfig {
+    pub pdf_path: PathBuf,
+    pub initial_sync: Option<(PathBuf, usize)>,
+    pub vmacs_sock: Option<PathBuf>,
+    pub synctex_editor: Option<String>,
+    pub invert: bool,
+}
+
+pub struct App {
+    doc: PdfDoc,
+    synctex: Option<SyncTex>,
+    ipc: Option<IpcServer>,
+    vmacs_sock: Option<PathBuf>,
+    synctex_editor: Option<String>,
+
+    // View state
+    page: usize, // 1-based
+    fit_mode: FitMode,
+    zoom: f64, // multiplier on 72pt -> logical px (1.0 = 96dpi logical)
+    scroll_x: f64,
+    scroll_y: f64,
+    invert: bool,
+
+    // Search & prompt
+    prompt: PromptMode,
+    prompt_buf: String,
+    search_query: String,
+    search_matches: Vec<usize>,
+    search_idx: usize,
+
+    // Status message & SyncTeX highlight
+    status_msg: Option<(String, Instant)>,
+    highlight: Option<SyncHighlight>,
+
+    // Wayland globals & objects
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    fractional_scale_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    decoration_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    surface: Option<wl_surface::WlSurface>,
+    viewport: Option<wp_viewport::WpViewport>,
+    xdg_surface: Option<xdg_surface::XdgSurface>,
+    xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    cursor_shape_mgr: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    cursor_shape_dev: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    current_cursor: Option<CursorShape>,
+    data_device_mgr: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    data_source: Option<wl_data_source::WlDataSource>,
+    copy_data: String,
+    ps_device_mgr: Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+    ps_device: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    ps_source: Option<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
+    ps_copy_data: String,
+
+    // Window geometry & scale
+    logical_w: i32,
+    logical_h: i32,
+    pending_w: i32,
+    pending_h: i32,
+    bounds_w: i32,
+    bounds_h: i32,
+    scale_120: u32, // fractional scale in 1/120ths (120 = 1.0x, 240 = 2.0x)
+    use_csd: bool,
+    maximized: bool,
+    fullscreen: bool,
+    activated: bool,
+    configured: bool,
+    dirty: bool,
+    frame_pending: bool,
+    closed: bool,
+    resize_settled_at: Option<Instant>,
+    buffers: [BufferSlot; 2],
+    font: UiFont,
+    ui: DesktopUi,
+    theme: Theme,
+    hovered_btn: Option<CsdButton>,
+    pressed_btn: Option<CsdButton>,
+    menu_open: bool,
+    menu_hovered: Option<MenuAction>,
+    menu_reloaded: bool,
+
+    // Input state
+    xkb: Xkb,
+    repeat: RepeatState,
+    pointer_x: f64,
+    pointer_y: f64,
+    pointer_serial: u32,
+    last_input_serial: u32,
+    axis_source: Option<wl_pointer::AxisSource>,
+    pending_axis_x: f64,
+    pending_axis_y: f64,
+    last_titlebar_click: Option<Instant>,
+    last_text_click: Option<(Instant, usize, usize)>,
+    selection: Option<TextSelection>,
+    sel_anchor: Option<(usize, usize)>,
+    selecting: bool,
+    sel_dragged: bool,
+    dragging: bool,
+    drag_last_x: f64,
+    drag_last_y: f64,
+}
+
+impl App {
+    fn new(cfg: ViewerConfig) -> Result<Self, String> {
+        let doc = PdfDoc::open(cfg.pdf_path.clone())?;
+        let synctex = SyncTex::load_for_pdf(&cfg.pdf_path);
+        let ipc = IpcServer::bind_for_pdf(&cfg.pdf_path).ok();
+
+        let ui = detect_desktop_ui();
+        let theme = theme_for_scheme(detect_color_scheme());
+        let mut font = UiFont::new(14);
+        if let Some(ui_path) = &ui.ui_font_path {
+            font.set_ui_font(ui_path);
+        }
+
+        let first_sz = doc.page_size(1);
+        let (default_w, default_h) = if first_sz.width_pt > first_sz.height_pt {
+            (900, 640)
+        } else {
+            (760, 860)
+        };
+
+        let mut app = Self {
+            doc,
+            synctex,
+            ipc,
+            vmacs_sock: cfg.vmacs_sock,
+            synctex_editor: cfg.synctex_editor,
+            page: 1,
+            fit_mode: FitMode::Width,
+            zoom: 1.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            invert: cfg.invert,
+            prompt: PromptMode::None,
+            prompt_buf: String::new(),
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_idx: 0,
+            status_msg: None,
+            highlight: None,
+            compositor: None,
+            shm: None,
+            wm_base: None,
+            viewporter: None,
+            fractional_scale_mgr: None,
+            decoration_mgr: None,
+            seat: None,
+            keyboard: None,
+            pointer: None,
+            surface: None,
+            viewport: None,
+            xdg_surface: None,
+            xdg_toplevel: None,
+            decoration: None,
+            cursor_shape_mgr: None,
+            cursor_shape_dev: None,
+            current_cursor: None,
+            data_device_mgr: None,
+            data_device: None,
+            data_source: None,
+            copy_data: String::new(),
+            ps_device_mgr: None,
+            ps_device: None,
+            ps_source: None,
+            ps_copy_data: String::new(),
+            logical_w: default_w,
+            logical_h: default_h,
+            pending_w: 0,
+            pending_h: 0,
+            bounds_w: 0,
+            bounds_h: 0,
+            scale_120: 120,
+            use_csd: false,
+            maximized: false,
+            fullscreen: false,
+            activated: true,
+            configured: false,
+            dirty: true,
+            frame_pending: false,
+            closed: false,
+            resize_settled_at: None,
+            buffers: [BufferSlot::empty(), BufferSlot::empty()],
+            font,
+            ui,
+            theme,
+            hovered_btn: None,
+            pressed_btn: None,
+            menu_open: false,
+            menu_hovered: None,
+            menu_reloaded: false,
+            xkb: Xkb::new().map_err(|e| e.to_string())?,
+            repeat: RepeatState::default(),
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_serial: 0,
+            last_input_serial: 0,
+            axis_source: None,
+            pending_axis_x: 0.0,
+            pending_axis_y: 0.0,
+            last_titlebar_click: None,
+            last_text_click: None,
+            selection: None,
+            sel_anchor: None,
+            selecting: false,
+            sel_dragged: false,
+            dragging: false,
+            drag_last_x: 0.0,
+            drag_last_y: 0.0,
+        };
+
+        if let Some((file, line)) = cfg.initial_sync {
+            app.apply_forward_sync(&file, line);
+        }
+
+        Ok(app)
+    }
+
+    fn scale_f(&self) -> f64 {
+        (self.scale_120 as f64) / 120.0
+    }
+
+    fn scale_px(&self, logical: i32) -> i32 {
+        (logical * self.scale_120 as i32 + 60) / 120
+    }
+
+    fn phys_w(&self) -> usize {
+        self.scale_px(self.logical_w.max(64)).max(64) as usize
+    }
+
+    fn phys_h(&self) -> usize {
+        self.scale_px(self.logical_h.max(64)).max(64) as usize
+    }
+
+    fn csd_active(&self) -> bool {
+        self.use_csd && !self.fullscreen
+    }
+
+    fn csd_h_logical(&self) -> i32 {
+        if self.csd_active() {
+            (self.ui.titlebar_font_px * 1.75)
+                .round()
+                .clamp(28.0, 40.0) as i32
+        } else {
+            0
+        }
+    }
+
+    fn csd_h_phys(&self) -> usize {
+        if self.csd_active() {
+            self.scale_px(self.csd_h_logical()).max(24) as usize
+        } else {
+            0
+        }
+    }
+
+    fn csd_border_phys(&self) -> usize {
+        if self.csd_active() && !self.maximized {
+            self.scale_px(1).max(1) as usize
+        } else {
+            0
+        }
+    }
+
+    fn csd_layout(&self) -> CsdLayout {
+        let btn_w = self.csd_h_phys();
+        CsdLayout::compute(
+            self.phys_w(),
+            self.csd_border_phys(),
+            btn_w,
+            &self.ui.buttons_left,
+            &self.ui.buttons_right,
+        )
+    }
+
+    fn hit_test(&self, lx: f64, ly: f64) -> HitZone {
+        if !self.csd_active() {
+            return HitZone::Client;
+        }
+        let pw = self.phys_w() as f64;
+        let ph = self.phys_h() as f64;
+        let px = lx * self.scale_f();
+        let py = ly * self.scale_f();
+
+        if !self.maximized {
+            let grab = self.scale_px(CSD_RESIZE_GRAB).max(4) as f64;
+            let top_grab = self.scale_px(3).max(2) as f64;
+            let left = px < grab;
+            let right = px >= pw - grab;
+            let top = py < top_grab;
+            let bottom = py >= ph - grab;
+
+            let edge = match (top, bottom, left, right) {
+                (true, _, true, _) => Some(xdg_toplevel::ResizeEdge::TopLeft),
+                (true, _, _, true) => Some(xdg_toplevel::ResizeEdge::TopRight),
+                (_, true, true, _) => Some(xdg_toplevel::ResizeEdge::BottomLeft),
+                (_, true, _, true) => Some(xdg_toplevel::ResizeEdge::BottomRight),
+                (true, _, _, _) => Some(xdg_toplevel::ResizeEdge::Top),
+                (_, true, _, _) => Some(xdg_toplevel::ResizeEdge::Bottom),
+                (_, _, true, _) => Some(xdg_toplevel::ResizeEdge::Left),
+                (_, _, _, true) => Some(xdg_toplevel::ResizeEdge::Right),
+                _ => None,
+            };
+            if let Some(e) = edge {
+                return HitZone::Resize(e);
+            }
+        }
+
+        let th = self.csd_h_phys();
+        if py < th as f64 {
+            if let Some(btn) = self.csd_layout().hit_test(px, th) {
+                return HitZone::Button(btn);
+            }
+            return HitZone::Titlebar;
+        }
+
+        HitZone::Client
+    }
+
+    fn cursor_for_zone(zone: HitZone) -> CursorShape {
+        match zone {
+            HitZone::Client | HitZone::Titlebar | HitZone::Button(_) => CursorShape::Default,
+            HitZone::Resize(edge) => match edge {
+                xdg_toplevel::ResizeEdge::Top => CursorShape::ResizeN,
+                xdg_toplevel::ResizeEdge::Bottom => CursorShape::ResizeS,
+                xdg_toplevel::ResizeEdge::Left => CursorShape::ResizeW,
+                xdg_toplevel::ResizeEdge::Right => CursorShape::ResizeE,
+                xdg_toplevel::ResizeEdge::TopLeft => CursorShape::ResizeNW,
+                xdg_toplevel::ResizeEdge::TopRight => CursorShape::ResizeNE,
+                xdg_toplevel::ResizeEdge::BottomLeft => CursorShape::ResizeSW,
+                xdg_toplevel::ResizeEdge::BottomRight => CursorShape::ResizeSE,
+                _ => CursorShape::Default,
+            },
+        }
+    }
+
+    fn set_cursor_shape(&mut self, shape: CursorShape) {
+        if self.current_cursor == Some(shape) {
+            return;
+        }
+        let Some(dev) = &self.cursor_shape_dev else {
+            return;
+        };
+        let s = match shape {
+            CursorShape::Default => wp_cursor_shape_device_v1::Shape::Default,
+            CursorShape::Text => wp_cursor_shape_device_v1::Shape::Text,
+            CursorShape::ResizeN => wp_cursor_shape_device_v1::Shape::NResize,
+            CursorShape::ResizeS => wp_cursor_shape_device_v1::Shape::SResize,
+            CursorShape::ResizeE => wp_cursor_shape_device_v1::Shape::EResize,
+            CursorShape::ResizeW => wp_cursor_shape_device_v1::Shape::WResize,
+            CursorShape::ResizeNW => wp_cursor_shape_device_v1::Shape::NwResize,
+            CursorShape::ResizeNE => wp_cursor_shape_device_v1::Shape::NeResize,
+            CursorShape::ResizeSW => wp_cursor_shape_device_v1::Shape::SwResize,
+            CursorShape::ResizeSE => wp_cursor_shape_device_v1::Shape::SeResize,
+        };
+        dev.set_shape(self.pointer_serial, s);
+        self.current_cursor = Some(shape);
+    }
+
+    fn reset_repeat(&mut self) {
+        self.repeat.timeout_ms = -1;
+        self.repeat.key = 0;
+        self.repeat.sym = KEY_NO_SYMBOL;
+        self.repeat.ch = None;
+    }
+
+    fn handle_repeat(&mut self, qh: &QueueHandle<Self>) {
+        if self.repeat.timeout_ms < 0 {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.repeat.last_tick).as_millis() as i32;
+        if elapsed < self.repeat.timeout_ms {
+            self.repeat.timeout_ms -= elapsed;
+            self.repeat.last_tick = now;
+            return;
+        }
+        self.repeat.last_tick = now;
+        self.repeat.timeout_ms = self.repeat.interval_ms;
+
+        let sym = self.repeat.sym;
+        let ch = self.repeat.ch;
+        let mods = self.xkb.mods;
+        if sym != KEY_NO_SYMBOL {
+            self.handle_key(sym, mods, ch, qh);
+        }
+    }
+
+    fn status_h_phys(&self) -> usize {
+        if self.prompt == PromptMode::None && (self.csd_active() || self.fullscreen) {
+            return 0;
+        }
+        ((STATUS_BAR_H as f64) * (self.ui.text_scale as f64) * self.scale_f()).round() as usize
+    }
+
+    fn viewport_rect_phys(&self) -> (usize, usize, usize, usize) {
+        let bw = self.csd_border_phys();
+        let top = self.csd_h_phys();
+        let bot = self
+            .phys_h()
+            .saturating_sub(self.status_h_phys() + bw);
+        let w = self.phys_w().saturating_sub(bw * 2);
+        let h = bot.saturating_sub(top);
+        (bw, top, w, h)
+    }
+
+    fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+        self.menu_hovered = None;
+        self.menu_reloaded = false;
+        self.dirty = true;
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu_open {
+            self.toggle_menu();
+        }
+    }
+
+    fn menu_layout(&self) -> Option<MenuLayout> {
+        if !self.menu_open {
+            return None;
+        }
+        let top_y = self.csd_h_phys();
+        let ui_scale = (self.scale_120 as f32 * self.ui.text_scale).round().max(60.0) as i32;
+        MenuLayout::compute(self.phys_w(), self.phys_h(), top_y, ui_scale)
+    }
+
+    fn apply_menu_action(&mut self, act: MenuAction) {
+        match act {
+            MenuAction::ZoomDec => {
+                self.zoom_by(1.0 / 1.15);
+                self.menu_reloaded = false;
+            }
+            MenuAction::ZoomInc => {
+                self.zoom_by(1.15);
+                self.menu_reloaded = false;
+            }
+            MenuAction::FitPrev | MenuAction::FitNext => {
+                self.fit_mode = match self.fit_mode {
+                    FitMode::Width => FitMode::Page,
+                    FitMode::Page | FitMode::Custom => FitMode::Width,
+                };
+                self.scroll_x = 0.0;
+                self.clamp_scroll();
+                self.request_current_and_neighbors();
+                self.menu_reloaded = false;
+                self.dirty = true;
+            }
+            MenuAction::PagePrev => {
+                self.goto_page(self.page.saturating_sub(1));
+                self.menu_reloaded = false;
+            }
+            MenuAction::PageNext => {
+                self.goto_page(self.page + 1);
+                self.menu_reloaded = false;
+            }
+            MenuAction::ThemePrev | MenuAction::ThemeNext => {
+                self.invert = !self.invert;
+                self.menu_reloaded = false;
+                self.dirty = true;
+            }
+            MenuAction::Reload => {
+                self.reload_all(true);
+                self.menu_reloaded = true;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn page_gap_phys(&self) -> usize {
+        self.scale_px(8).max(4) as usize
+    }
+
+    fn page_pad_phys(&self) -> usize {
+        self.scale_px(6).max(2) as usize
+    }
+
+    /// Compute vertical continuous layout for all pages: `(pages, total_h, max_page_w)` in physical px.
+    fn doc_layout(&self) -> (Vec<PageBox>, usize, usize) {
+        let (_, _, vw, vh) = self.viewport_rect_phys();
+        let pad = self.page_pad_phys().min(vw / 16);
+        let avail_w = vw.saturating_sub(pad * 2).max(32) as f64;
+        let avail_h = vh.saturating_sub(pad * 2).max(32) as f64;
+        let gap = self.page_gap_phys() as i32;
+
+        let count = self.doc.page_count.max(1);
+        let mut pages = Vec::with_capacity(count);
+        let mut y = pad as i32;
+        let mut max_w = 0usize;
+
+        for p in 1..=count {
+            let sz = self.doc.page_size(p);
+            let px_per_pt = match self.fit_mode {
+                FitMode::Width => avail_w / sz.width_pt,
+                FitMode::Page => (avail_w / sz.width_pt).min(avail_h / sz.height_pt),
+                FitMode::Custom => (96.0 / 72.0) * self.scale_f() * self.zoom,
+            };
+            let w = (sz.width_pt * px_per_pt).round().max(16.0) as usize;
+            let h = (sz.height_pt * px_per_pt).round().max(16.0) as usize;
+            let raw_dpi = (px_per_pt * 72.0).round().clamp(36.0, 480.0) as u32;
+            let dpi = (((raw_dpi + 3) / 6) * 6).max(36);
+            max_w = max_w.max(w);
+            pages.push(PageBox {
+                page: p,
+                top_y: y,
+                w,
+                h,
+                dpi,
+            });
+            y += h as i32 + gap;
+        }
+
+        let total_h = (y - gap + pad as i32).max(0) as usize;
+        (pages, total_h, max_w)
+    }
+
+    fn page_screen_origin(&self, pb: &PageBox, total_h: usize, max_w: usize) -> (i32, i32) {
+        let (vx, vy, vw, vh) = self.viewport_rect_phys();
+        let x = if max_w <= vw {
+            vx as i32 + ((vw - pb.w) / 2) as i32
+        } else {
+            vx as i32 + ((max_w - pb.w) / 2) as i32
+                - ((self.scroll_x * self.scale_f()).round() as i32)
+        };
+        let y = if total_h <= vh {
+            vy as i32 + ((vh - total_h) / 2) as i32 + pb.top_y
+        } else {
+            vy as i32 + pb.top_y - ((self.scroll_y * self.scale_f()).round() as i32)
+        };
+        (x, y)
+    }
+
+    fn sync_current_page(&mut self, pages: &[PageBox]) {
+        let (_, _, _, vh) = self.viewport_rect_phys();
+        let mid_y = (self.scroll_y * self.scale_f()).round() as i32 + (vh / 2) as i32;
+        let mut best = self.page.clamp(1, pages.len().max(1));
+        for pb in pages {
+            if pb.top_y <= mid_y {
+                best = pb.page;
+            } else {
+                break;
+            }
+        }
+        self.page = best;
+    }
+
+    fn current_zoom_pct(&self) -> u32 {
+        let sz = self.doc.page_size(self.page);
+        let (pages, _, _) = self.doc_layout();
+        let pb = pages.get(self.page.saturating_sub(1)).copied().unwrap_or(PageBox {
+            page: 1,
+            top_y: 0,
+            w: 100,
+            h: 100,
+            dpi: 96,
+        });
+        let eff = ((pb.w as f64) / sz.width_pt) / ((96.0 / 72.0) * self.scale_f());
+        (eff * 100.0).round().max(1.0) as u32
+    }
+
+    fn clamp_scroll(&mut self) {
+        let (pages, total_h, max_w) = self.doc_layout();
+        let (_, _, vw, vh) = self.viewport_rect_phys();
+        let s = self.scale_f();
+        let max_x = (max_w.saturating_sub(vw) as f64) / s;
+        let max_y = (total_h.saturating_sub(vh) as f64) / s;
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+        self.sync_current_page(&pages);
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    fn request_current_and_neighbors(&mut self) {
+        let (pages, total_h, max_w) = self.doc_layout();
+        let (_, vy, _, vh) = self.viewport_rect_phys();
+        let clip_y0 = vy as i32;
+        let clip_y1 = (vy + vh) as i32;
+
+        let mut first_vis: Option<usize> = None;
+        let mut last_vis: Option<usize> = None;
+        for (i, pb) in pages.iter().enumerate() {
+            let (_, oy) = self.page_screen_origin(pb, total_h, max_w);
+            if oy + pb.h as i32 > clip_y0 && oy < clip_y1 {
+                if first_vis.is_none() {
+                    first_vis = Some(i);
+                }
+                last_vis = Some(i);
+                self.doc.request_render(pb.page, pb.dpi, true);
+            }
+        }
+        let first = first_vis.unwrap_or_else(|| self.page.saturating_sub(1));
+        let last = last_vis.unwrap_or(first);
+        if first > 0 {
+            let pb = pages[first - 1];
+            self.doc.request_render(pb.page, pb.dpi, false);
+        }
+        if last + 1 < pages.len() {
+            let pb = pages[last + 1];
+            self.doc.request_render(pb.page, pb.dpi, false);
+        }
+    }
+
+    fn goto_page(&mut self, p: usize) {
+        let clamped = p.clamp(1, self.doc.page_count.max(1));
+        let (pages, _, _) = self.doc_layout();
+        let pad = self.page_pad_phys() as i32;
+        let target_y = pages
+            .get(clamped - 1)
+            .map(|pb| (pb.top_y - pad).max(0) as f64 / self.scale_f())
+            .unwrap_or(0.0);
+        self.page = clamped;
+        self.scroll_y = target_y;
+        self.scroll_x = 0.0;
+        self.clamp_scroll();
+        self.request_current_and_neighbors();
+        self.dirty = true;
+    }
+
+    fn scroll_by(&mut self, dx_logical: f64, dy_logical: f64) {
+        let (pages, total_h, max_w) = self.doc_layout();
+        let (_, _, vw, vh) = self.viewport_rect_phys();
+        let s = self.scale_f();
+        let max_y = (total_h.saturating_sub(vh) as f64) / s;
+        let max_x = (max_w.saturating_sub(vw) as f64) / s;
+
+        let new_x = (self.scroll_x + dx_logical).clamp(0.0, max_x);
+        let new_y = (self.scroll_y + dy_logical).clamp(0.0, max_y);
+        if (new_x - self.scroll_x).abs() > 0.01 || (new_y - self.scroll_y).abs() > 0.01 {
+            let old_page = self.page;
+            self.scroll_x = new_x;
+            self.scroll_y = new_y;
+            self.sync_current_page(&pages);
+            if self.page != old_page {
+                self.request_current_and_neighbors();
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn zoom_by(&mut self, factor: f64) {
+        let (_, old_total_h, _) = self.doc_layout();
+        let old_ratio = if old_total_h > 0 {
+            (self.scroll_y * self.scale_f()) / (old_total_h as f64)
+        } else {
+            0.0
+        };
+        if self.fit_mode != FitMode::Custom {
+            let sz = self.doc.page_size(self.page);
+            let (pages, _, _) = self.doc_layout();
+            let pw = pages
+                .get(self.page.saturating_sub(1))
+                .map(|pb| pb.w)
+                .unwrap_or(612);
+            self.zoom = ((pw as f64) / sz.width_pt) / ((96.0 / 72.0) * self.scale_f());
+            self.fit_mode = FitMode::Custom;
+        }
+        self.zoom = (self.zoom * factor).clamp(0.25, 6.0);
+        let (_, new_total_h, _) = self.doc_layout();
+        self.scroll_y = (old_ratio * (new_total_h as f64)) / self.scale_f();
+        self.clamp_scroll();
+        self.request_current_and_neighbors();
+        self.dirty = true;
+    }
+
+    fn reload_all(&mut self, notify: bool) {
+        if self.doc.reload().is_ok() {
+            if self.page > self.doc.page_count {
+                self.page = self.doc.page_count.max(1);
+            }
+            self.selection = None;
+            self.sel_anchor = None;
+            self.selecting = false;
+            self.synctex = SyncTex::load_for_pdf(&self.doc.path);
+            self.clamp_scroll();
+            self.request_current_and_neighbors();
+            if notify {
+                self.set_status("Reloaded");
+            } else {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn point_to_page_pt(&self, lx: f64, ly: f64) -> Option<(usize, f64, f64)> {
+        let px = lx * self.scale_f();
+        let py = ly * self.scale_f();
+        let (pages, total_h, max_w) = self.doc_layout();
+        for pb in &pages {
+            let (ox, oy) = self.page_screen_origin(pb, total_h, max_w);
+            let rel_x = px - ox as f64;
+            let rel_y = py - oy as f64;
+            if rel_x >= 0.0 && rel_y >= 0.0 && rel_x <= pb.w as f64 && rel_y <= pb.h as f64 {
+                let sz = self.doc.page_size(pb.page);
+                let x_pt = (rel_x / pb.w as f64) * sz.width_pt;
+                let y_pt = (rel_y / pb.h as f64) * sz.height_pt;
+                return Some((pb.page, x_pt, y_pt));
+            }
+        }
+        None
+    }
+
+    fn hit_test_word(&mut self, lx: f64, ly: f64, exact_only: bool) -> Option<(usize, usize)> {
+        let (page, x_pt, y_pt) = self.point_to_page_pt(lx, ly)?;
+        let words = self.doc.page_words(page);
+        if words.is_empty() {
+            return None;
+        }
+        // Direct hit (with small 2pt padding).
+        for (i, w) in words.iter().enumerate() {
+            if x_pt >= w.x_pt - 2.0
+                && x_pt <= w.x_pt + w.w_pt + 2.0
+                && y_pt >= w.y_pt - 2.0
+                && y_pt <= w.y_pt + w.h_pt + 2.0
+            {
+                return Some((page, i));
+            }
+        }
+        if exact_only {
+            return None;
+        }
+        // Nearest word (heavily weighting vertical distance so dragging along a line stays on that line).
+        let mut best_i = 0;
+        let mut best_score = f64::INFINITY;
+        for (i, w) in words.iter().enumerate() {
+            let dx = if x_pt < w.x_pt {
+                w.x_pt - x_pt
+            } else if x_pt > w.x_pt + w.w_pt {
+                x_pt - (w.x_pt + w.w_pt)
+            } else {
+                0.0
+            };
+            let dy = if y_pt < w.y_pt {
+                w.y_pt - y_pt
+            } else if y_pt > w.y_pt + w.h_pt {
+                y_pt - (w.y_pt + w.h_pt)
+            } else {
+                0.0
+            };
+            let score = dy * 8.0 + dx;
+            if score < best_score {
+                best_score = score;
+                best_i = i;
+            }
+        }
+        Some((page, best_i))
+    }
+
+    fn is_over_cached_word(&self, lx: f64, ly: f64) -> bool {
+        let Some((page, x_pt, y_pt)) = self.point_to_page_pt(lx, ly) else {
+            return false;
+        };
+        let Some(words) = self.doc.cached_page_words(page) else {
+            return false;
+        };
+        words.iter().any(|w| {
+            x_pt >= w.x_pt - 2.0
+                && x_pt <= w.x_pt + w.w_pt + 2.0
+                && y_pt >= w.y_pt - 2.0
+                && y_pt <= w.y_pt + w.h_pt + 2.0
+        })
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let words = self.doc.cached_page_words(sel.page)?;
+        let txt = join_selected_words(words, sel.anchor, sel.focus);
+        (!txt.is_empty()).then_some(txt)
+    }
+
+    fn d_copy_text(&mut self, text: String, serial: u32, qh: &QueueHandle<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        self.d_uncopy();
+        let (Some(dm), Some(dd)) = (&self.data_device_mgr, &self.data_device) else {
+            return;
+        };
+        self.copy_data = text;
+        let src = dm.create_data_source(qh, ());
+        src.offer("text/plain;charset=utf-8".into());
+        src.offer("UTF8_STRING".into());
+        src.offer("text/plain".into());
+        dd.set_selection(Some(&src), serial);
+        self.data_source = Some(src);
+    }
+
+    fn d_uncopy(&mut self) {
+        if let Some(src) = self.data_source.take() {
+            src.destroy();
+        }
+        self.copy_data.clear();
+    }
+
+    fn ps_copy_text(&mut self, text: String, serial: u32, qh: &QueueHandle<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        self.ps_uncopy();
+        let (Some(pm), Some(pd)) = (&self.ps_device_mgr, &self.ps_device) else {
+            return;
+        };
+        self.ps_copy_data = text;
+        let src = pm.create_source(qh, ());
+        src.offer("text/plain;charset=utf-8".into());
+        src.offer("UTF8_STRING".into());
+        src.offer("text/plain".into());
+        pd.set_selection(Some(&src), serial);
+        self.ps_source = Some(src);
+    }
+
+    fn ps_uncopy(&mut self) {
+        if let Some(src) = self.ps_source.take() {
+            src.destroy();
+        }
+        self.ps_copy_data.clear();
+    }
+
+    fn copy_selection(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(txt) = self.selected_text() {
+            let n = txt.chars().count();
+            self.d_copy_text(txt, self.last_input_serial, qh);
+            self.set_status(format!("Copied {n} chars"));
+        }
+    }
+
+    fn apply_forward_sync(&mut self, file: &Path, line: usize) {
+        if self.synctex.is_none() {
+            self.synctex = SyncTex::load_for_pdf(&self.doc.path);
+        }
+        let Some(st) = &self.synctex else {
+            self.set_status("No .synctex.gz found");
+            return;
+        };
+        if let Some(res) = st.forward(file, line) {
+            self.page = res.page.clamp(1, self.doc.page_count.max(1));
+            let (pages, _, _) = self.doc_layout();
+            let pb = pages[self.page - 1];
+            let sz = self.doc.page_size(self.page);
+            let (_, _, _, vh) = self.viewport_rect_phys();
+            let target_y_phys = pb.top_y as f64 + (res.y_pt / sz.height_pt) * (pb.h as f64);
+            let desired_top = (target_y_phys - (vh as f64) * 0.35).max(0.0);
+            self.scroll_y = desired_top / self.scale_f();
+            self.clamp_scroll();
+            self.highlight = Some(SyncHighlight {
+                rect: res,
+                started: Instant::now(),
+            });
+            self.request_current_and_neighbors();
+            self.set_status(format!(
+                "SyncTeX: {}:{} -> p.{}",
+                file.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                line,
+                self.page
+            ));
+        } else {
+            self.set_status(format!("SyncTeX: no match for line {line}"));
+        }
+    }
+
+    fn handle_inverse_click(&mut self, lx: f64, ly: f64) {
+        if self.synctex.is_none() {
+            self.synctex = SyncTex::load_for_pdf(&self.doc.path);
+        }
+        let Some(st) = &self.synctex else {
+            self.set_status("No .synctex.gz for inverse search");
+            return;
+        };
+
+        let px = lx * self.scale_f();
+        let py = ly * self.scale_f();
+        let (pages, total_h, max_w) = self.doc_layout();
+        let mut hit = None;
+        for pb in &pages {
+            let (ox, oy) = self.page_screen_origin(pb, total_h, max_w);
+            let rel_x = px - ox as f64;
+            let rel_y = py - oy as f64;
+            if rel_x >= 0.0 && rel_y >= 0.0 && rel_x <= pb.w as f64 && rel_y <= pb.h as f64 {
+                hit = Some((*pb, rel_x, rel_y));
+                break;
+            }
+        }
+        let Some((pb, rel_x, rel_y)) = hit else {
+            return;
+        };
+
+        let sz = self.doc.page_size(pb.page);
+        let x_pt = (rel_x / pb.w as f64) * sz.width_pt;
+        let y_pt = (rel_y / pb.h as f64) * sz.height_pt;
+
+        let Some(inv) = st.inverse(pb.page, x_pt, y_pt) else {
+            self.set_status("SyncTeX: no source location here");
+            return;
+        };
+
+        let mut sent = false;
+        if let Some(sock) = &self.vmacs_sock {
+            sent = send_to_vmacs(sock, &inv.file, inv.line);
+        }
+        if !sent {
+            if let Some(tpl) = &self.synctex_editor {
+                let cmd_str = tpl
+                    .replace("%f", &inv.file.to_string_lossy())
+                    .replace("%l", &inv.line.to_string());
+                let _ = Command::new("sh")
+                    .args(["-c", &cmd_str])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                sent = true;
+            }
+        }
+
+        let fname = inv
+            .file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| inv.file.display().to_string());
+        if sent {
+            self.set_status(format!("Source -> {fname}:{}", inv.line));
+        } else {
+            self.set_status(format!("Source: {fname}:{} (no editor linked)", inv.line));
+        }
+    }
+
+    fn handle_key(&mut self, sym: Keysym, mods: u8, ch: Option<char>, qh: &QueueHandle<Self>) {
+        let ctrl = (mods & MOD_CTRL) != 0;
+        let alt = (mods & MOD_ALT) != 0;
+
+        if self.menu_open && sym == keys::ESCAPE {
+            self.close_menu();
+            return;
+        }
+        if ctrl && ch == Some(',') {
+            self.toggle_menu();
+            return;
+        }
+
+        if self.prompt != PromptMode::None {
+            match sym {
+                keys::ESCAPE => {
+                    self.prompt = PromptMode::None;
+                    self.prompt_buf.clear();
+                    self.dirty = true;
+                }
+                keys::RETURN | keys::KP_ENTER => {
+                    let mode = self.prompt;
+                    let input = std::mem::take(&mut self.prompt_buf);
+                    self.prompt = PromptMode::None;
+                    match mode {
+                        PromptMode::Search => {
+                            self.search_query = input;
+                            self.search_matches = self.doc.search(&self.search_query);
+                            self.search_idx = 0;
+                            if let Some(&p) = self.search_matches.first() {
+                                self.goto_page(p);
+                                self.set_status(format!(
+                                    "Match 1/{} for \"{}\"",
+                                    self.search_matches.len(),
+                                    self.search_query
+                                ));
+                            } else if !self.search_query.is_empty() {
+                                self.set_status(format!("No match for \"{}\"", self.search_query));
+                            }
+                        }
+                        PromptMode::GotoPage => {
+                            if let Ok(p) = input.trim().parse::<usize>() {
+                                self.goto_page(p);
+                            }
+                        }
+                        PromptMode::None => {}
+                    }
+                    self.dirty = true;
+                }
+                keys::BACKSPACE => {
+                    self.prompt_buf.pop();
+                    self.dirty = true;
+                }
+                _ => {
+                    if ctrl && ch == Some('g') {
+                        self.prompt = PromptMode::None;
+                        self.prompt_buf.clear();
+                        self.dirty = true;
+                    } else if !ctrl && !alt {
+                        if let Some(c) = ch {
+                            if !c.is_control() {
+                                self.prompt_buf.push(c);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if ctrl {
+            match ch {
+                Some('q') => {
+                    self.closed = true;
+                    return;
+                }
+                Some('c') | Some('C') => {
+                    if self.selection.is_some() {
+                        self.copy_selection(qh);
+                    }
+                    return;
+                }
+                Some('s') => {
+                    self.prompt = PromptMode::Search;
+                    self.prompt_buf.clear();
+                    self.dirty = true;
+                    return;
+                }
+                Some('n') => {
+                    self.scroll_by(0.0, 80.0);
+                    return;
+                }
+                Some('p') => {
+                    self.scroll_by(0.0, -80.0);
+                    return;
+                }
+                Some('v') => {
+                    self.goto_page(self.page + 1);
+                    return;
+                }
+                Some('=') | Some('+') => {
+                    self.zoom_by(1.15);
+                    return;
+                }
+                Some('-') => {
+                    self.zoom_by(1.0 / 1.15);
+                    return;
+                }
+                Some('0') => {
+                    self.fit_mode = FitMode::Width;
+                    self.scroll_x = 0.0;
+                    self.clamp_scroll();
+                    self.request_current_and_neighbors();
+                    self.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if alt {
+            match ch {
+                Some('v') => {
+                    self.goto_page(self.page.saturating_sub(1));
+                    return;
+                }
+                Some('g') => {
+                    self.prompt = PromptMode::GotoPage;
+                    self.prompt_buf.clear();
+                    self.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match sym {
+            keys::DOWN => self.scroll_by(0.0, 80.0),
+            keys::UP => self.scroll_by(0.0, -80.0),
+            keys::RIGHT => self.scroll_by(80.0, 0.0),
+            keys::LEFT => self.scroll_by(-80.0, 0.0),
+            keys::PAGE_DOWN => self.goto_page(self.page + 1),
+            keys::PAGE_UP | keys::BACKSPACE => self.goto_page(self.page.saturating_sub(1)),
+            keys::HOME => self.goto_page(1),
+            keys::END => self.goto_page(self.doc.page_count),
+            keys::ESCAPE => {
+                if self.selection.take().is_some() {
+                    self.dirty = true;
+                }
+            }
+            keys::F11 => {
+                if let Some(tl) = &self.xdg_toplevel {
+                    if self.fullscreen {
+                        tl.unset_fullscreen();
+                    } else {
+                        tl.set_fullscreen(None);
+                    }
+                }
+            }
+            _ => match ch {
+                Some('q') => self.closed = true,
+                Some('y') => self.copy_selection(qh),
+                Some('j') => self.scroll_by(0.0, 80.0),
+                Some('k') => self.scroll_by(0.0, -80.0),
+                Some('l') => self.scroll_by(80.0, 0.0),
+                Some('h') => self.scroll_by(-80.0, 0.0),
+                Some(' ') => self.goto_page(self.page + 1),
+                Some('n') => {
+                    if !self.search_matches.is_empty() {
+                        self.search_idx = (self.search_idx + 1) % self.search_matches.len();
+                        let p = self.search_matches[self.search_idx];
+                        self.goto_page(p);
+                        self.set_status(format!(
+                            "Match {}/{} for \"{}\"",
+                            self.search_idx + 1,
+                            self.search_matches.len(),
+                            self.search_query
+                        ));
+                    } else {
+                        self.goto_page(self.page + 1);
+                    }
+                }
+                Some('N') => {
+                    if !self.search_matches.is_empty() {
+                        self.search_idx = (self.search_idx + self.search_matches.len() - 1)
+                            % self.search_matches.len();
+                        let p = self.search_matches[self.search_idx];
+                        self.goto_page(p);
+                        self.set_status(format!(
+                            "Match {}/{} for \"{}\"",
+                            self.search_idx + 1,
+                            self.search_matches.len(),
+                            self.search_query
+                        ));
+                    }
+                }
+                Some('p') => self.goto_page(self.page.saturating_sub(1)),
+                Some('g') => self.goto_page(1),
+                Some('G') => self.goto_page(self.doc.page_count),
+                Some('+') | Some('=') => self.zoom_by(1.15),
+                Some('-') => self.zoom_by(1.0 / 1.15),
+                Some('0') | Some('w') => {
+                    self.fit_mode = FitMode::Width;
+                    self.scroll_x = 0.0;
+                    self.clamp_scroll();
+                    self.request_current_and_neighbors();
+                    self.dirty = true;
+                }
+                Some('f') => {
+                    self.fit_mode = FitMode::Page;
+                    self.scroll_x = 0.0;
+                    self.scroll_y = 0.0;
+                    self.request_current_and_neighbors();
+                    self.dirty = true;
+                }
+                Some('i') => {
+                    self.invert = !self.invert;
+                    self.dirty = true;
+                }
+                Some('r') => self.reload_all(true),
+                Some('/') => {
+                    self.prompt = PromptMode::Search;
+                    self.prompt_buf.clear();
+                    self.dirty = true;
+                }
+                Some(':') => {
+                    self.prompt = PromptMode::GotoPage;
+                    self.prompt_buf.clear();
+                    self.dirty = true;
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn poll_ipc(&mut self) {
+        let cmds = match &self.ipc {
+            Some(s) => s.poll_commands(),
+            None => return,
+        };
+        for cmd in cmds {
+            match cmd {
+                IpcCommand::SetVmacsSock(sock) => {
+                    self.vmacs_sock = Some(sock);
+                }
+                IpcCommand::Reload => {
+                    self.reload_all(true);
+                }
+                IpcCommand::Sync { file, line } => {
+                    // Refresh PDF & SyncTeX if changed on disk before jumping.
+                    if self.doc.check_file_changed() {
+                        self.synctex = SyncTex::load_for_pdf(&self.doc.path);
+                    } else {
+                        self.synctex = SyncTex::load_for_pdf(&self.doc.path);
+                    }
+                    self.apply_forward_sync(&file, line);
+                }
+            }
+        }
+    }
+
+    fn draw_if_needed(&mut self, qh: &QueueHandle<Self>) {
+        if !self.configured || !self.dirty || self.frame_pending {
+            return;
+        }
+        let Some(surface) = self.surface.clone() else {
+            return;
+        };
+        let Some(shm) = self.shm.clone() else {
+            return;
+        };
+
+        let pw = self.phys_w();
+        let ph = self.phys_h();
+        let slot_idx = if !self.buffers[0].busy {
+            0
+        } else if !self.buffers[1].busy {
+            1
+        } else {
+            return;
+        };
+
+        if self.buffers[slot_idx].width != pw || self.buffers[slot_idx].height != ph {
+            self.buffers[slot_idx].reset();
+            let Ok((mem, fd, stride)) = ShmMemory::allocate(pw, ph) else {
+                return;
+            };
+            let pool: wl_shm_pool::WlShmPool =
+                shm.create_pool(fd.as_fd(), (stride * ph) as i32, qh, ());
+            let wl_buf = pool.create_buffer(
+                0,
+                pw as i32,
+                ph as i32,
+                stride as i32,
+                wl_shm::Format::Xrgb8888,
+                qh,
+                slot_idx,
+            );
+            pool.destroy();
+            self.buffers[slot_idx] = BufferSlot {
+                wl_buf: Some(wl_buf),
+                mem: Some(mem),
+                width: pw,
+                height: ph,
+                busy: false,
+            };
+        }
+
+        // Gather metrics before borrowing buffer pixels mutably.
+        let (pages, total_h, max_w) = self.doc_layout();
+        let csd_h = self.csd_h_phys();
+        let csd_border = self.csd_border_phys();
+        let status_h = self.status_h_phys();
+        let clip_y0 = csd_h;
+        let clip_y1 = ph.saturating_sub(status_h + csd_border);
+        let scale = self.scale_f();
+        let invert = self.invert;
+        let theme = self.theme;
+        let target_dpi = pages
+            .get(self.page.saturating_sub(1))
+            .map(|p| p.dpi)
+            .unwrap_or(96);
+
+        // Collect all visible pages and request renders for any missing/stale ones.
+        let mut visible_pages = Vec::new();
+        for pb in &pages {
+            let (ox, oy) = self.page_screen_origin(pb, total_h, max_w);
+            if oy + pb.h as i32 > clip_y0 as i32 && oy < clip_y1 as i32 {
+                let cached = self
+                    .doc
+                    .get_cached(pb.page, pb.dpi)
+                    .map(|(img, exact)| (img.clone(), exact));
+                if self.resize_settled_at.is_none()
+                    && cached.as_ref().is_none_or(|(_, exact)| !exact)
+                {
+                    self.doc.request_render(pb.page, pb.dpi, true);
+                }
+                visible_pages.push((*pb, ox, oy, cached));
+            }
+        }
+
+        // Collect selection highlight rectangles for visible pages.
+        let mut sel_rects = Vec::new();
+        if let Some(sel) = self.selection {
+            if let Some((pb, ox, oy, _)) = visible_pages.iter().find(|(pb, _, _, _)| pb.page == sel.page) {
+                if let Some(words) = self.doc.cached_page_words(sel.page) {
+                    if !words.is_empty() {
+                        let sz = self.doc.page_size(pb.page);
+                        let lo = sel.anchor.min(sel.focus).min(words.len() - 1);
+                        let hi = sel.anchor.max(sel.focus).min(words.len() - 1);
+                        for w in &words[lo..=hi] {
+                            let sx = *ox + ((w.x_pt / sz.width_pt) * pb.w as f64).round() as i32;
+                            let sy = *oy + ((w.y_pt / sz.height_pt) * pb.h as f64).round() as i32;
+                            let sw = ((w.w_pt / sz.width_pt) * pb.w as f64).round().max(2.0) as i32;
+                            let sh = ((w.h_pt / sz.height_pt) * pb.h as f64).round().max(2.0) as i32;
+                            sel_rects.push((sx, sy, sw, sh));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute highlight alpha if active and on a visible page.
+        let hl_draw = self.highlight.as_ref().and_then(|hl| {
+            let elapsed = hl.started.elapsed().as_millis();
+            if elapsed >= HIGHLIGHT_MS {
+                return None;
+            }
+            let (pb, ox, oy, _) = visible_pages.iter().find(|(pb, _, _, _)| pb.page == hl.rect.page)?;
+            let sz = self.doc.page_size(pb.page);
+            let frac = 1.0 - (elapsed as f64 / HIGHLIGHT_MS as f64);
+            let alpha = (frac * 110.0) as u8;
+            let hx = *ox + ((hl.rect.x_pt / sz.width_pt) * pb.w as f64).round() as i32;
+            let hy = *oy + ((hl.rect.y_pt / sz.height_pt) * pb.h as f64).round() as i32;
+            let hw = ((hl.rect.w_pt / sz.width_pt) * pb.w as f64).round().max(16.0) as i32;
+            let hh = ((hl.rect.h_pt / sz.height_pt) * pb.h as f64).round().max(12.0) as i32;
+            Some((hx, hy, hw, hh, alpha))
+        });
+
+        let font_px = (13.0 * self.ui.text_scale as f64 * scale).round() as i32;
+        self.font.rescale(font_px);
+
+        let fname = self
+            .doc
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vue".into());
+
+        // Clear expired status message (after 4s).
+        if let Some((_, t)) = &self.status_msg {
+            if t.elapsed() >= Duration::from_secs(4) {
+                self.status_msg = None;
+            }
+        }
+
+        let left_text = match self.prompt {
+            PromptMode::Search => format!("/{}_", self.prompt_buf),
+            PromptMode::GotoPage => format!("Goto page: {}_", self.prompt_buf),
+            PromptMode::None => {
+                if let Some((msg, _)) = &self.status_msg {
+                    msg.clone()
+                } else {
+                    fname.clone()
+                }
+            }
+        };
+        let sync_tag = if self.synctex.is_some() {
+            "  [SyncTeX]"
+        } else {
+            ""
+        };
+        let inv_tag = if self.invert { "  [Dark]" } else { "" };
+        let right_text = format!(
+            "Page {}/{}  {}dpi{}{}",
+            self.page, self.doc.page_count, target_dpi, sync_tag, inv_tag
+        );
+
+        let csd_layout = (self.csd_active() && csd_h > 0).then(|| self.csd_layout());
+        let menu_layout = self.menu_layout();
+        let zoom_pct = self.current_zoom_pct();
+        let fit_label = match self.fit_mode {
+            FitMode::Width => "Width",
+            FitMode::Page => "Page",
+            FitMode::Custom => "Custom",
+        };
+
+        let pixels = self.buffers[slot_idx].mem.as_mut().unwrap().pixels_mut();
+        pixels.fill(theme.canvas_bg);
+
+        // Draw all visible pages continuously.
+        let page_bg = if invert { PAGE_BG_DARK } else { PAGE_BG_LIGHT };
+        for (pb, ox, oy, cached) in &visible_pages {
+            let y0 = (*oy).max(clip_y0 as i32);
+            let y1 = (*oy + pb.h as i32).min(clip_y1 as i32);
+            if y1 > y0 {
+                fill_rect(pixels, pw, ph, *ox, y0, pb.w as i32, y1 - y0, page_bg);
+            }
+            if let Some((img, _)) = cached {
+                blit_page(
+                    pixels, pw, ph, clip_y0, clip_y1, img, *ox, *oy, pb.w, pb.h, invert,
+                );
+            }
+        }
+
+        // Draw text selection highlights.
+        for (sx, sy, sw, sh) in sel_rects {
+            let y0 = sy.max(clip_y0 as i32);
+            let y1 = (sy + sh).min(clip_y1 as i32);
+            if y1 > y0 {
+                blend_rect(pixels, pw, ph, sx - 1, y0, sw + 2, y1 - y0, 0x3584E4, 90);
+            }
+        }
+
+        // Draw SyncTeX highlight flash.
+        if let Some((hx, hy, hw, hh, alpha)) = hl_draw {
+            if hy + hh > clip_y0 as i32 && hy < clip_y1 as i32 {
+                blend_rect(pixels, pw, ph, hx - 4, hy - 2, hw + 8, hh + 4, 0xFFCC00, alpha);
+            }
+        }
+
+        let titlebar_info = if let Some((msg, _)) = &self.status_msg {
+            format!("{msg}  ·  {}/{}", self.page, self.doc.page_count)
+        } else {
+            right_text.clone()
+        };
+
+        // Draw bottom status bar only when needed (prompt open, or non-CSD windowed mode).
+        if status_h > 0 {
+            let bar_y = clip_y1 as i32;
+            let bar_x = csd_border as i32;
+            let bar_w = pw.saturating_sub(csd_border * 2) as i32;
+            fill_rect(pixels, pw, ph, bar_x, bar_y, bar_w, status_h as i32, theme.bar_bg);
+            fill_rect(
+                pixels,
+                pw,
+                ph,
+                bar_x,
+                bar_y,
+                bar_w,
+                csd_border.max(1) as i32,
+                theme.bar_border,
+            );
+            let text_y = bar_y + ((status_h as i32) - (self.font.cheight as i32)) / 2;
+            let pad_x = bar_x + (10.0 * scale) as i32;
+            let left_color = if self.prompt != PromptMode::None {
+                theme.bar_accent
+            } else {
+                theme.bar_fg
+            };
+            self.font
+                .draw_text(pixels, pw, ph, pad_x, text_y, &left_text, left_color);
+            if csd_layout.is_none() {
+                let right_w = (right_text.chars().count() * self.font.cwidth) as i32;
+                let right_x =
+                    (pw as i32 - csd_border as i32 - right_w - (10.0 * scale) as i32).max(pad_x);
+                self.font
+                    .draw_text(pixels, pw, ph, right_x, text_y, &right_text, theme.bar_muted);
+            }
+        }
+
+        // Draw CSD titlebar & 4-sided outer border.
+        if let Some(layout) = &csd_layout {
+            let style = CsdStyle {
+                titlebar_h: csd_h,
+                border_w: csd_border,
+                btn_w: csd_h,
+                title_px: (self.ui.titlebar_font_px as f64 * scale) as f32,
+                layout,
+                right_info: &titlebar_info,
+                bg: theme.bg,
+                fg: theme.fg,
+                activated: self.activated,
+                maximized: self.maximized,
+                menu_open: self.menu_open,
+                hovered: self.hovered_btn,
+                pressed: self.pressed_btn,
+            };
+            draw_csd(pixels, pw, ph, &self.font, &fname, &style);
+        }
+
+        // Draw hamburger menu overlay on top of everything (matching vex).
+        if let Some(layout) = &menu_layout {
+            let view = MenuView {
+                zoom_pct,
+                fit_label,
+                page: self.page,
+                page_count: self.doc.page_count,
+                invert: self.invert,
+                reloaded: self.menu_reloaded,
+                bg: theme.bg,
+                fg: theme.fg,
+                hovered: self.menu_hovered,
+            };
+            draw_menu(pixels, pw, ph, &self.font, layout, &view);
+        }
+
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(self.logical_w.max(1), self.logical_h.max(1));
+        } else {
+            surface.set_buffer_scale((self.scale_120 / 120).max(1) as i32);
+        }
+
+        let wl_buf = self.buffers[slot_idx].wl_buf.as_ref().unwrap();
+        self.buffers[slot_idx].busy = true;
+        surface.attach(Some(wl_buf), 0, 0);
+        surface.damage_buffer(0, 0, pw as i32, ph as i32);
+        surface.frame(qh, ());
+        surface.commit();
+
+        self.frame_pending = true;
+        self.dirty = false;
+    }
+}
+
+pub fn run(cfg: ViewerConfig) -> Result<(), String> {
+    let conn =
+        Connection::connect_to_env().map_err(|e| format!("Wayland connection failed: {e}"))?;
+    let mut event_queue = conn.new_event_queue();
+    let qh = event_queue.handle();
+
+    let mut app = App::new(cfg)?;
+
+    let display = conn.display();
+    display.get_registry(&qh, ());
+    event_queue
+        .roundtrip(&mut app)
+        .map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
+
+    let compositor = app
+        .compositor
+        .clone()
+        .ok_or("Compositor missing wl_compositor")?;
+    let wm_base = app.wm_base.clone().ok_or("Compositor missing xdg_wm_base")?;
+
+    let surface = compositor.create_surface(&qh, ());
+    if let Some(vp_mgr) = &app.viewporter {
+        app.viewport = Some(vp_mgr.get_viewport(&surface, &qh, ()));
+    }
+    if let Some(fs_mgr) = &app.fractional_scale_mgr {
+        let _ = fs_mgr.get_fractional_scale(&surface, &qh, ());
+    }
+
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    let title = app
+        .doc
+        .path
+        .file_name()
+        .map(|n| format!("vue — {}", n.to_string_lossy()))
+        .unwrap_or_else(|| "vue".into());
+    xdg_toplevel.set_title(title);
+    xdg_toplevel.set_app_id("vue".into());
+
+    if let Some(dec_mgr) = &app.decoration_mgr {
+        let dec = dec_mgr.get_toplevel_decoration(&xdg_toplevel, &qh, ());
+        dec.unset_mode();
+        app.decoration = Some(dec);
+    } else {
+        app.use_csd = true;
+    }
+
+    if let (Some(dm), Some(seat)) = (&app.data_device_mgr, &app.seat) {
+        app.data_device = Some(dm.get_data_device(seat, &qh, ()));
+    }
+    if let (Some(pm), Some(seat)) = (&app.ps_device_mgr, &app.seat) {
+        app.ps_device = Some(pm.get_device(seat, &qh, ()));
+    }
+
+    surface.commit();
+    app.surface = Some(surface);
+    app.xdg_surface = Some(xdg_surface);
+    app.xdg_toplevel = Some(xdg_toplevel);
+
+    let wl_fd = conn.as_fd().as_raw_fd();
+    let ipc_fd = app.ipc.as_ref().map(|s| s.raw_fd());
+
+    while !app.closed {
+        event_queue
+            .dispatch_pending(&mut app)
+            .map_err(|e| format!("Wayland dispatch failed: {e}"))?;
+
+        app.poll_ipc();
+
+        if app.doc.poll_completed() {
+            app.dirty = true;
+        }
+        if app.doc.check_file_changed() {
+            app.synctex = SyncTex::load_for_pdf(&app.doc.path);
+            app.clamp_scroll();
+            app.request_current_and_neighbors();
+            app.set_status("Reloaded");
+        }
+
+        let waiting_resize = if let Some(t) = app.resize_settled_at {
+            if t.elapsed().as_millis() >= RESIZE_DEBOUNCE_MS {
+                app.resize_settled_at = None;
+                app.doc.cancel_pending_renders();
+                app.request_current_and_neighbors();
+                app.dirty = true;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let animating_hl = if let Some(hl) = &app.highlight {
+            if hl.started.elapsed().as_millis() < HIGHLIGHT_MS {
+                app.dirty = true;
+                true
+            } else {
+                app.highlight = None;
+                app.dirty = true;
+                false
+            }
+        } else {
+            false
+        };
+
+        app.draw_if_needed(&qh);
+        let _ = conn.flush();
+
+        let mut timeout_ms = if animating_hl || waiting_resize { 16 } else { 80 };
+        if app.repeat.timeout_ms >= 0 {
+            timeout_ms = timeout_ms.min(app.repeat.timeout_ms);
+        }
+
+        if let Some(guard) = conn.prepare_read() {
+            let mut fds = [
+                libc::pollfd {
+                    fd: wl_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: ipc_fd.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if ipc_fd.is_some() { 2 } else { 1 };
+            let ret = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+            if ret > 0 && (fds[0].revents & libc::POLLHUP) != 0 {
+                app.closed = true;
+                drop(guard);
+            } else if ret > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
+
+        app.handle_repeat(&qh);
+    }
+
+    Ok(())
+}
+
+// --- Wayland Dispatch implementations ---
+
+delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_shm::WlShm);
+delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_surface::WlSurface);
+delegate_noop!(App: ignore wp_viewporter::WpViewporter);
+delegate_noop!(App: ignore wp_viewport::WpViewport);
+delegate_noop!(App: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(App: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(App: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(App: ignore wl_data_offer::WlDataOffer);
+delegate_noop!(App: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
+delegate_noop!(App: ignore zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for App {
+    fn event(
+        app: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    app.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                }
+                "wl_shm" => {
+                    app.shm = Some(reg.bind(name, 1, qh, ()));
+                }
+                "xdg_wm_base" => {
+                    app.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                }
+                "wl_seat" => {
+                    app.seat = Some(reg.bind(name, version.min(7), qh, ()));
+                }
+                "wp_viewporter" => {
+                    app.viewporter = Some(reg.bind(name, 1, qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    app.fractional_scale_mgr = Some(reg.bind(name, 1, qh, ()));
+                }
+                "zxdg_decoration_manager_v1" => {
+                    app.decoration_mgr = Some(reg.bind(name, 1, qh, ()));
+                }
+                "wp_cursor_shape_manager_v1" => {
+                    app.cursor_shape_mgr = Some(reg.bind(name, 1, qh, ()));
+                }
+                "wl_data_device_manager" => {
+                    app.data_device_mgr = Some(reg.bind(name, version.min(3), qh, ()));
+                }
+                "zwp_primary_selection_device_manager_v1" => {
+                    app.ps_device_mgr = Some(reg.bind(name, 1, qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for App {
+    fn event(
+        app: &mut Self,
+        xs: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xs.ack_configure(serial);
+            let (new_w, new_h) = if app.pending_w > 0 && app.pending_h > 0 {
+                (app.pending_w, app.pending_h)
+            } else if !app.configured && app.bounds_w > 0 && app.bounds_h > 0 {
+                let max_w = (app.bounds_w * 85 / 100).max(320);
+                let max_h = (app.bounds_h * 88 / 100).max(320);
+                (app.logical_w.min(max_w), app.logical_h.min(max_h))
+            } else {
+                (app.logical_w, app.logical_h)
+            };
+
+            if new_w != app.logical_w || new_h != app.logical_h {
+                let (_, old_total_h, _) = app.doc_layout();
+                let old_ratio = if old_total_h > 0 {
+                    (app.scroll_y * app.scale_f()) / (old_total_h as f64)
+                } else {
+                    0.0
+                };
+                app.logical_w = new_w;
+                app.logical_h = new_h;
+                let (_, new_total_h, _) = app.doc_layout();
+                app.scroll_y = (old_ratio * (new_total_h as f64)) / app.scale_f();
+                if app.configured {
+                    app.resize_settled_at = Some(Instant::now());
+                }
+            }
+
+            let was_configured = app.configured;
+            app.configured = true;
+            app.clamp_scroll();
+            if !was_configured {
+                app.request_current_and_neighbors();
+            }
+            app.dirty = true;
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                app.pending_w = width;
+                app.pending_h = height;
+
+                let mut new_max = false;
+                let mut new_fs = false;
+                let mut new_act = false;
+                for c in states.chunks_exact(4) {
+                    let s = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                    if s == xdg_toplevel::State::Maximized as u32 {
+                        new_max = true;
+                    } else if s == xdg_toplevel::State::Fullscreen as u32 {
+                        new_fs = true;
+                    } else if s == xdg_toplevel::State::Activated as u32 {
+                        new_act = true;
+                    }
+                }
+                if app.maximized != new_max
+                    || app.fullscreen != new_fs
+                    || app.activated != new_act
+                {
+                    app.maximized = new_max;
+                    app.fullscreen = new_fs;
+                    app.activated = new_act;
+                    app.dirty = true;
+                }
+            }
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                if width > 0 && height > 0 {
+                    app.bounds_w = width;
+                    app.bounds_h = height;
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                app.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            app.use_csd = matches!(mode, WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide));
+            app.dirty = true;
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if scale >= 60 && scale != app.scale_120 {
+                app.scale_120 = scale;
+                app.request_current_and_neighbors();
+                app.dirty = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        &slot: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            app.buffers[slot].busy = false;
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            app.frame_pending = false;
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for App {
+    fn event(
+        app: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            if let WEnum::Value(caps) = capabilities {
+                if caps.contains(wl_seat::Capability::Keyboard) && app.keyboard.is_none() {
+                    app.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+                if caps.contains(wl_seat::Capability::Pointer) && app.pointer.is_none() {
+                    let ptr = seat.get_pointer(qh, ());
+                    if let Some(mgr) = &app.cursor_shape_mgr {
+                        app.cursor_shape_dev = Some(mgr.get_pointer(&ptr, qh, ()));
+                    }
+                    app.pointer = Some(ptr);
+                } else if !caps.contains(wl_seat::Capability::Pointer)
+                    && let Some(ptr) = app.pointer.take()
+                {
+                    if let Some(dev) = app.cursor_shape_dev.take() {
+                        dev.destroy();
+                    }
+                    ptr.release();
+                    app.current_cursor = None;
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
+                    app.xkb.load_keymap_from_fd(fd.as_raw_fd(), size as usize);
+                }
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                app.reset_repeat();
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                app.xkb
+                    .update_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                app.reset_repeat();
+            }
+            wl_keyboard::Event::Key {
+                serial, key, state, ..
+            } => {
+                if matches!(state, WEnum::Value(wl_keyboard::KeyState::Released)) {
+                    if app.repeat.key == key {
+                        app.reset_repeat();
+                    }
+                    return;
+                }
+                app.last_input_serial = serial;
+                let sym = app.xkb.key_sym(key);
+                if sym != KEY_NO_SYMBOL {
+                    let ch = keysym_to_char(sym);
+                    let mods = app.xkb.mods;
+                    app.handle_key(sym, mods, ch, qh);
+                    if app.xkb.key_repeats(key) && app.repeat.delay_ms >= 0 {
+                        app.repeat.key = key;
+                        app.repeat.sym = sym;
+                        app.repeat.ch = ch;
+                        app.repeat.timeout_ms = app.repeat.delay_ms;
+                        app.repeat.last_tick = Instant::now();
+                    }
+                }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                let rate = rate.min(1000);
+                app.repeat.interval_ms = if rate > 0 { 1000 / rate } else { -1 };
+                app.repeat.delay_ms = if rate > 0 { delay } else { -1 };
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                app.pointer_serial = serial;
+                app.pointer_x = surface_x;
+                app.pointer_y = surface_y;
+                app.current_cursor = None;
+                let zone = app.hit_test(surface_x, surface_y);
+                let hov = match zone {
+                    HitZone::Button(b) => Some(b),
+                    _ => None,
+                };
+                if app.hovered_btn != hov {
+                    app.hovered_btn = hov;
+                    app.dirty = true;
+                }
+                let shape = if zone == HitZone::Client
+                    && app.is_over_cached_word(surface_x, surface_y)
+                {
+                    CursorShape::Text
+                } else {
+                    Self::cursor_for_zone(zone)
+                };
+                app.set_cursor_shape(shape);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                app.current_cursor = None;
+                app.axis_source = None;
+                app.pending_axis_x = 0.0;
+                app.pending_axis_y = 0.0;
+                if app.hovered_btn.take().is_some()
+                    || app.pressed_btn.take().is_some()
+                    || app.menu_hovered.take().is_some()
+                {
+                    app.dirty = true;
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                app.pointer_x = surface_x;
+                app.pointer_y = surface_y;
+                if let Some(layout) = app.menu_layout() {
+                    let px = surface_x * app.scale_f();
+                    let py = surface_y * app.scale_f();
+                    if layout.panel.contains(px, py) {
+                        let new_hover = layout.hit_test(px, py);
+                        if app.menu_hovered != new_hover {
+                            app.menu_hovered = new_hover;
+                            app.dirty = true;
+                        }
+                        if app.hovered_btn.take().is_some() {
+                            app.dirty = true;
+                        }
+                        app.set_cursor_shape(CursorShape::Default);
+                        return;
+                    } else if app.menu_hovered.take().is_some() {
+                        app.dirty = true;
+                    }
+                }
+                if app.selecting {
+                    if let Some((anchor_page, anchor_idx)) = app.sel_anchor {
+                        if let Some((hit_page, hit_idx)) =
+                            app.hit_test_word(surface_x, surface_y, false)
+                            && hit_page == anchor_page
+                        {
+                            app.sel_dragged = true;
+                            let next = TextSelection {
+                                page: anchor_page,
+                                anchor: anchor_idx,
+                                focus: hit_idx,
+                            };
+                            if app.selection != Some(next) {
+                                app.selection = Some(next);
+                                app.dirty = true;
+                            }
+                        }
+                    }
+                    app.set_cursor_shape(CursorShape::Text);
+                } else if app.dragging {
+                    let dx = app.drag_last_x - surface_x;
+                    let dy = app.drag_last_y - surface_y;
+                    app.drag_last_x = surface_x;
+                    app.drag_last_y = surface_y;
+                    app.scroll_by(dx, dy);
+                } else {
+                    let zone = app.hit_test(surface_x, surface_y);
+                    let hov = match zone {
+                        HitZone::Button(b) => Some(b),
+                        _ => None,
+                    };
+                    if app.hovered_btn != hov {
+                        app.hovered_btn = hov;
+                        app.dirty = true;
+                    }
+                    let shape = if zone == HitZone::Client
+                        && app.is_over_cached_word(surface_x, surface_y)
+                    {
+                        CursorShape::Text
+                    } else {
+                        Self::cursor_for_zone(zone)
+                    };
+                    app.set_cursor_shape(shape);
+                }
+            }
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state,
+                ..
+            } => {
+                const BTN_LEFT: u32 = 0x110;
+                const BTN_MIDDLE: u32 = 0x112;
+                let pressed = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                if pressed {
+                    app.last_input_serial = serial;
+                }
+                if button == BTN_MIDDLE {
+                    if pressed {
+                        app.dragging = true;
+                        app.drag_last_x = app.pointer_x;
+                        app.drag_last_y = app.pointer_y;
+                    } else {
+                        app.dragging = false;
+                    }
+                    return;
+                }
+                if button == BTN_LEFT {
+                    let zone = app.hit_test(app.pointer_x, app.pointer_y);
+                    if let Some(layout) = app.menu_layout() {
+                        let px = app.pointer_x * app.scale_f();
+                        let py = app.pointer_y * app.scale_f();
+                        if layout.panel.contains(px, py) {
+                            if pressed && let Some(act) = layout.hit_test(px, py) {
+                                app.apply_menu_action(act);
+                            }
+                            return;
+                        } else if pressed && zone != HitZone::Button(CsdButton::Menu) {
+                            app.close_menu();
+                            if zone == HitZone::Client {
+                                return;
+                            }
+                        }
+                    }
+                    if pressed {
+                        match zone {
+                            HitZone::Resize(edge) => {
+                                if let (Some(tl), Some(seat)) = (&app.xdg_toplevel, &app.seat) {
+                                    tl.resize(seat, serial, edge);
+                                }
+                                return;
+                            }
+                            HitZone::Button(btn) => {
+                                app.pressed_btn = Some(btn);
+                                app.dirty = true;
+                                return;
+                            }
+                            HitZone::Titlebar => {
+                                if let (Some(tl), Some(seat)) = (&app.xdg_toplevel, &app.seat) {
+                                    let now = Instant::now();
+                                    let is_dbl = app.last_titlebar_click.is_some_and(|t| {
+                                        now.duration_since(t).as_millis() < DOUBLE_CLICK_MS
+                                    });
+                                    if is_dbl {
+                                        app.last_titlebar_click = None;
+                                        if app.maximized {
+                                            tl.unset_maximized();
+                                        } else {
+                                            tl.set_maximized();
+                                        }
+                                    } else {
+                                        app.last_titlebar_click = Some(now);
+                                        tl._move(seat, serial);
+                                    }
+                                }
+                                return;
+                            }
+                            HitZone::Client => {}
+                        }
+                        let (px, py) = (app.pointer_x, app.pointer_y);
+                        if (app.xkb.mods & MOD_CTRL) != 0 {
+                            app.handle_inverse_click(px, py);
+                        } else if let Some((page, word_idx)) = app.hit_test_word(px, py, false) {
+                            let now = Instant::now();
+                            let is_dbl = app.last_text_click.is_some_and(|(t, p, idx)| {
+                                p == page
+                                    && idx == word_idx
+                                    && now.duration_since(t).as_millis() < DOUBLE_CLICK_MS
+                            });
+                            if is_dbl {
+                                app.last_text_click = None;
+                                app.selecting = false;
+                                app.sel_dragged = false;
+                                app.sel_anchor = None;
+                                app.selection = Some(TextSelection {
+                                    page,
+                                    anchor: word_idx,
+                                    focus: word_idx,
+                                });
+                                if let Some(txt) = app.selected_text() {
+                                    app.ps_copy_text(txt, serial, qh);
+                                }
+                                app.dirty = true;
+                            } else {
+                                app.last_text_click = Some((now, page, word_idx));
+                                app.selecting = true;
+                                app.sel_dragged = false;
+                                app.sel_anchor = Some((page, word_idx));
+                                if app.selection.take().is_some() {
+                                    app.dirty = true;
+                                }
+                            }
+                        } else {
+                            if app.selection.take().is_some() {
+                                app.dirty = true;
+                            }
+                            app.dragging = true;
+                            app.drag_last_x = px;
+                            app.drag_last_y = py;
+                        }
+                    } else {
+                        if let Some(btn) = app.pressed_btn.take() {
+                            app.dirty = true;
+                            if zone == HitZone::Button(btn) {
+                                match btn {
+                                    CsdButton::Menu => app.toggle_menu(),
+                                    CsdButton::Minimize => {
+                                        if let Some(tl) = &app.xdg_toplevel {
+                                            tl.set_minimized();
+                                        }
+                                    }
+                                    CsdButton::Maximize => {
+                                        if let Some(tl) = &app.xdg_toplevel {
+                                            if app.maximized {
+                                                tl.unset_maximized();
+                                            } else {
+                                                tl.set_maximized();
+                                            }
+                                        }
+                                    }
+                                    CsdButton::Close => {
+                                        app.closed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if app.selecting {
+                            app.selecting = false;
+                            app.sel_anchor = None;
+                            if app.sel_dragged
+                                && let Some(txt) = app.selected_text()
+                            {
+                                app.ps_copy_text(txt, serial, qh);
+                            }
+                            app.sel_dragged = false;
+                        }
+                        app.dragging = false;
+                    }
+                }
+            }
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(src),
+            } => {
+                app.axis_source = Some(src);
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll)) {
+                    app.pending_axis_y += value;
+                } else if matches!(axis, WEnum::Value(wl_pointer::Axis::HorizontalScroll)) {
+                    app.pending_axis_x += value;
+                }
+            }
+            wl_pointer::Event::Frame => {
+                let dx = std::mem::take(&mut app.pending_axis_x);
+                let dy = std::mem::take(&mut app.pending_axis_y);
+                let src = app.axis_source.take();
+                if dx != 0.0 || dy != 0.0 {
+                    let is_touchpad = matches!(
+                        src,
+                        Some(wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous)
+                    );
+                    let mult = if is_touchpad { 1.0 } else { 3.5 };
+                    if dy != 0.0 && (app.xkb.mods & MOD_CTRL) != 0 {
+                        if is_touchpad {
+                            let factor = (-dy * 0.008).exp().clamp(0.85, 1.18);
+                            app.zoom_by(factor);
+                        } else if dy < 0.0 {
+                            app.zoom_by(1.12);
+                        } else {
+                            app.zoom_by(1.0 / 1.12);
+                        }
+                    } else if dy != 0.0 && (app.xkb.mods & MOD_SHIFT) != 0 {
+                        app.scroll_by((dx + dy) * mult, 0.0);
+                    } else {
+                        app.scroll_by(dx * mult, dy * mult);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_device::Event::DataOffer { id } = event {
+            id.destroy();
+        }
+    }
+
+    event_created_child!(App, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(app.copy_data.as_bytes());
+            }
+            wl_data_source::Event::Cancelled => {
+                app.d_uncopy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_device_v1::Event::DataOffer { offer } = event {
+            offer.destroy();
+        }
+    }
+
+    event_created_child!(App, zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(app.ps_copy_data.as_bytes());
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                app.ps_uncopy();
+            }
+            _ => {}
+        }
+    }
+}
