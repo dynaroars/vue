@@ -8,7 +8,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop, event_created_child};
+use wayland_client::{Connection, Proxy, Dispatch, QueueHandle, WEnum, delegate_noop, event_created_child};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
@@ -26,7 +26,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::ipc::{IpcCommand, IpcServer, send_to_vmacs};
-use crate::pdf::{PdfDoc, join_selected_words};
+use crate::pdf::{LinkTarget, PdfDoc, join_selected_words};
 use crate::render::{
     CsdButton, CsdLayout, CsdStyle, DesktopUi, MenuAction, MenuLayout, MenuView, PAGE_BG_DARK,
     PAGE_BG_LIGHT, ShmMemory, Theme, UiFont, blend_rect, blit_page, detect_color_scheme,
@@ -45,6 +45,8 @@ const RESIZE_DEBOUNCE_MS: u128 = 120;
 enum CursorShape {
     Default,
     Text,
+    Pointer,
+    Grabbing,
     ResizeN,
     ResizeS,
     ResizeE,
@@ -258,6 +260,10 @@ pub struct App {
     dragging: bool,
     drag_last_x: f64,
     drag_last_y: f64,
+    hovered_link: Option<LinkTarget>,
+    pressed_link: Option<(LinkTarget, f64, f64)>,
+    jump_back: Vec<(usize, f64)>,
+    jump_forward: Vec<(usize, f64)>,
 }
 
 impl App {
@@ -275,9 +281,9 @@ impl App {
 
         let first_sz = doc.page_size(1);
         let (default_w, default_h) = if first_sz.width_pt > first_sz.height_pt {
-            (900, 640)
+            (1400, 960)
         } else {
-            (760, 860)
+            (1100, 1280)
         };
 
         let mut app = Self {
@@ -367,6 +373,10 @@ impl App {
             dragging: false,
             drag_last_x: 0.0,
             drag_last_y: 0.0,
+            hovered_link: None,
+            pressed_link: None,
+            jump_back: Vec::new(),
+            jump_forward: Vec::new(),
         };
 
         if let Some((file, line)) = cfg.initial_sync {
@@ -504,6 +514,8 @@ impl App {
         let s = match shape {
             CursorShape::Default => wp_cursor_shape_device_v1::Shape::Default,
             CursorShape::Text => wp_cursor_shape_device_v1::Shape::Text,
+            CursorShape::Pointer => wp_cursor_shape_device_v1::Shape::Pointer,
+            CursorShape::Grabbing => wp_cursor_shape_device_v1::Shape::Grabbing,
             CursorShape::ResizeN => wp_cursor_shape_device_v1::Shape::NResize,
             CursorShape::ResizeS => wp_cursor_shape_device_v1::Shape::SResize,
             CursorShape::ResizeE => wp_cursor_shape_device_v1::Shape::EResize,
@@ -589,11 +601,11 @@ impl App {
     fn apply_menu_action(&mut self, act: MenuAction) {
         match act {
             MenuAction::ZoomDec => {
-                self.zoom_by(1.0 / 1.15);
+                self.zoom_step(-1);
                 self.menu_reloaded = false;
             }
             MenuAction::ZoomInc => {
-                self.zoom_by(1.15);
+                self.zoom_step(1);
                 self.menu_reloaded = false;
             }
             MenuAction::FitPrev | MenuAction::FitNext => {
@@ -621,7 +633,7 @@ impl App {
                 self.dirty = true;
             }
             MenuAction::Reload => {
-                self.reload_all(true);
+                self.reload_all();
                 self.menu_reloaded = true;
                 self.dirty = true;
             }
@@ -706,6 +718,9 @@ impl App {
     }
 
     fn current_zoom_pct(&self) -> u32 {
+        if self.fit_mode == FitMode::Custom {
+            return (self.zoom * 100.0).round().max(1.0) as u32;
+        }
         let sz = self.doc.page_size(self.page);
         let (pages, _, _) = self.doc_layout();
         let pb = pages.get(self.page.saturating_sub(1)).copied().unwrap_or(PageBox {
@@ -802,24 +817,15 @@ impl App {
         }
     }
 
-    fn zoom_by(&mut self, factor: f64) {
+    fn set_zoom(&mut self, new_zoom: f64) {
         let (_, old_total_h, _) = self.doc_layout();
         let old_ratio = if old_total_h > 0 {
             (self.scroll_y * self.scale_f()) / (old_total_h as f64)
         } else {
             0.0
         };
-        if self.fit_mode != FitMode::Custom {
-            let sz = self.doc.page_size(self.page);
-            let (pages, _, _) = self.doc_layout();
-            let pw = pages
-                .get(self.page.saturating_sub(1))
-                .map(|pb| pb.w)
-                .unwrap_or(612);
-            self.zoom = ((pw as f64) / sz.width_pt) / ((96.0 / 72.0) * self.scale_f());
-            self.fit_mode = FitMode::Custom;
-        }
-        self.zoom = (self.zoom * factor).clamp(0.25, 6.0);
+        self.fit_mode = FitMode::Custom;
+        self.zoom = new_zoom.clamp(0.25, 6.0);
         let (_, new_total_h, _) = self.doc_layout();
         self.scroll_y = (old_ratio * (new_total_h as f64)) / self.scale_f();
         self.clamp_scroll();
@@ -827,23 +833,48 @@ impl App {
         self.dirty = true;
     }
 
-    fn reload_all(&mut self, notify: bool) {
-        if self.doc.reload().is_ok() {
-            if self.page > self.doc.page_count {
-                self.page = self.doc.page_count.max(1);
-            }
-            self.selection = None;
-            self.sel_anchor = None;
-            self.selecting = false;
-            self.synctex = SyncTex::load_for_pdf(&self.doc.path);
-            self.clamp_scroll();
-            self.request_current_and_neighbors();
-            if notify {
-                self.set_status("Reloaded");
-            } else {
-                self.dirty = true;
-            }
+    fn zoom_by(&mut self, factor: f64) {
+        let base = if self.fit_mode == FitMode::Custom {
+            self.zoom
+        } else {
+            let sz = self.doc.page_size(self.page);
+            let (pages, _, _) = self.doc_layout();
+            let pw = pages
+                .get(self.page.saturating_sub(1))
+                .map(|pb| pb.w)
+                .unwrap_or(612);
+            ((pw as f64) / sz.width_pt) / ((96.0 / 72.0) * self.scale_f())
+        };
+        self.set_zoom(base * factor);
+    }
+
+    fn zoom_step(&mut self, delta_pct: i32) {
+        let cur_pct = self.current_zoom_pct() as i32;
+        let next_pct = (cur_pct + delta_pct).clamp(25, 600);
+        self.set_zoom((next_pct as f64) / 100.0);
+    }
+
+    fn reload_all(&mut self) {
+        match self.doc.reload() {
+            Ok(()) => self.after_reload(),
+            Err(err) => self.set_status(err),
         }
+    }
+
+    fn after_reload(&mut self) {
+        self.page = self.page.min(self.doc.page_count);
+        self.selection = None;
+        self.sel_anchor = None;
+        self.selecting = false;
+        self.hovered_link = None;
+        self.pressed_link = None;
+        self.highlight = None;
+        self.search_matches.clear();
+        self.search_idx = 0;
+        self.synctex = SyncTex::load_for_pdf(&self.doc.path);
+        self.clamp_scroll();
+        self.request_current_and_neighbors();
+        self.set_status("Reloaded");
     }
 
     fn point_to_page_pt(&self, lx: f64, ly: f64) -> Option<(usize, f64, f64)> {
@@ -923,6 +954,130 @@ impl App {
                 && y_pt >= w.y_pt - 2.0
                 && y_pt <= w.y_pt + w.h_pt + 2.0
         })
+    }
+
+    fn hit_test_link(&mut self, lx: f64, ly: f64) -> Option<LinkTarget> {
+        let (page, x_pt, y_pt) = self.point_to_page_pt(lx, ly)?;
+        let links = self.doc.page_links(page);
+        links
+            .iter()
+            .find(|l| {
+                x_pt >= l.x_pt
+                    && x_pt <= l.x_pt + l.w_pt
+                    && y_pt >= l.y_pt
+                    && y_pt <= l.y_pt + l.h_pt
+            })
+            .map(|l| l.target.clone())
+    }
+
+    fn goto_page_at(&mut self, target_page: usize, y_pt: Option<f64>, record_history: bool) {
+        if record_history {
+            self.jump_back.push((self.page, self.scroll_y));
+            if self.jump_back.len() > 64 {
+                self.jump_back.remove(0);
+            }
+            self.jump_forward.clear();
+        }
+        let clamped = target_page.clamp(1, self.doc.page_count.max(1));
+        let (pages, _, _) = self.doc_layout();
+        if let Some(pb) = pages.get(clamped - 1) {
+            let target_y_phys = if let Some(y) = y_pt {
+                let sz = self.doc.page_size(clamped);
+                let frac = if sz.height_pt > 0.0 {
+                    (y / sz.height_pt).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (pb.top_y as f64 + frac * (pb.h as f64) - 16.0 * self.scale_f()).max(0.0)
+            } else {
+                let pad = self.page_pad_phys() as i32;
+                (pb.top_y - pad).max(0) as f64
+            };
+            self.page = clamped;
+            self.scroll_y = target_y_phys / self.scale_f();
+            self.scroll_x = 0.0;
+            self.clamp_scroll();
+            self.request_current_and_neighbors();
+            self.dirty = true;
+        }
+    }
+
+    fn jump_history_back(&mut self) {
+        let Some((page, scroll_y)) = self.jump_back.pop() else {
+            return;
+        };
+        self.jump_forward.push((self.page, self.scroll_y));
+        self.page = page.clamp(1, self.doc.page_count.max(1));
+        self.scroll_y = scroll_y;
+        self.clamp_scroll();
+        self.request_current_and_neighbors();
+        self.set_status(format!("Back -> p.{}", self.page));
+    }
+
+    fn jump_history_forward(&mut self) {
+        let Some((page, scroll_y)) = self.jump_forward.pop() else {
+            return;
+        };
+        self.jump_back.push((self.page, self.scroll_y));
+        self.page = page.clamp(1, self.doc.page_count.max(1));
+        self.scroll_y = scroll_y;
+        self.clamp_scroll();
+        self.request_current_and_neighbors();
+        self.set_status(format!("Forward -> p.{}", self.page));
+    }
+
+    fn open_link(&mut self, target: LinkTarget) {
+        match target {
+            LinkTarget::Uri(uri) => {
+                match Command::new("xdg-open")
+                    .arg(&uri)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(_) => self.set_status(format!("Opening {uri}")),
+                    Err(e) => self.set_status(format!("Failed to open link: {e}")),
+                }
+            }
+            LinkTarget::GotoPage { page, y_pt } => {
+                self.goto_page_at(page, y_pt, true);
+                self.set_status(format!("-> Page {}", self.page));
+            }
+            LinkTarget::RemoteFile { path, .. } => {
+                let resolved = {
+                    let p = Path::new(&path);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        self.doc
+                            .path
+                            .parent()
+                            .map(|dir| dir.join(p))
+                            .unwrap_or_else(|| p.to_path_buf())
+                    }
+                };
+                match Command::new("xdg-open")
+                    .arg(&resolved)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(_) => self.set_status(format!("Opening {path}")),
+                    Err(e) => self.set_status(format!("Failed to open {path}: {e}")),
+                }
+            }
+            LinkTarget::NamedAction(name) => match name.as_str() {
+                "NextPage" => self.goto_page(self.page + 1),
+                "PrevPage" => self.goto_page(self.page.saturating_sub(1)),
+                "FirstPage" => self.goto_page_at(1, None, true),
+                "LastPage" => self.goto_page_at(self.doc.page_count, None, true),
+                "GoBack" => self.jump_history_back(),
+                "GoForward" => self.jump_history_forward(),
+                _ => self.set_status(format!("Unsupported action: {name}")),
+            },
+        }
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -1192,11 +1347,11 @@ impl App {
                     return;
                 }
                 Some('=') | Some('+') => {
-                    self.zoom_by(1.15);
+                    self.zoom_step(1);
                     return;
                 }
                 Some('-') => {
-                    self.zoom_by(1.0 / 1.15);
+                    self.zoom_step(-1);
                     return;
                 }
                 Some('0') => {
@@ -1212,6 +1367,17 @@ impl App {
         }
 
         if alt {
+            match sym {
+                keys::LEFT => {
+                    self.jump_history_back();
+                    return;
+                }
+                keys::RIGHT => {
+                    self.jump_history_forward();
+                    return;
+                }
+                _ => {}
+            }
             match ch {
                 Some('v') => {
                     self.goto_page(self.page.saturating_sub(1));
@@ -1290,8 +1456,8 @@ impl App {
                 Some('p') => self.goto_page(self.page.saturating_sub(1)),
                 Some('g') => self.goto_page(1),
                 Some('G') => self.goto_page(self.doc.page_count),
-                Some('+') | Some('=') => self.zoom_by(1.15),
-                Some('-') => self.zoom_by(1.0 / 1.15),
+                Some('+') | Some('=') => self.zoom_step(1),
+                Some('-') => self.zoom_step(-1),
                 Some('0') | Some('w') => {
                     self.fit_mode = FitMode::Width;
                     self.scroll_x = 0.0;
@@ -1310,7 +1476,7 @@ impl App {
                     self.invert = !self.invert;
                     self.dirty = true;
                 }
-                Some('r') => self.reload_all(true),
+                Some('r') => self.reload_all(),
                 Some('/') => {
                     self.prompt = PromptMode::Search;
                     self.prompt_buf.clear();
@@ -1337,12 +1503,12 @@ impl App {
                     self.vmacs_sock = Some(sock);
                 }
                 IpcCommand::Reload => {
-                    self.reload_all(true);
+                    self.reload_all();
                 }
                 IpcCommand::Sync { file, line } => {
                     // Refresh PDF & SyncTeX if changed on disk before jumping.
-                    if self.doc.check_file_changed() {
-                        self.synctex = SyncTex::load_for_pdf(&self.doc.path);
+                    if self.doc.check_file_changed(true) {
+                        self.after_reload();
                     } else {
                         self.synctex = SyncTex::load_for_pdf(&self.doc.path);
                     }
@@ -1480,19 +1646,14 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "vue".into());
 
-        // Clear expired status message (after 4s).
-        if let Some((_, t)) = &self.status_msg {
-            if t.elapsed() >= Duration::from_secs(4) {
-                self.status_msg = None;
-            }
-        }
-
         let left_text = match self.prompt {
             PromptMode::Search => format!("/{}_", self.prompt_buf),
             PromptMode::GotoPage => format!("Goto page: {}_", self.prompt_buf),
             PromptMode::None => {
                 if let Some((msg, _)) = &self.status_msg {
                     msg.clone()
+                } else if let Some(link) = &self.hovered_link {
+                    link.display_label()
                 } else {
                     fname.clone()
                 }
@@ -1554,6 +1715,8 @@ impl App {
 
         let titlebar_info = if let Some((msg, _)) = &self.status_msg {
             format!("{msg}  ·  {}/{}", self.page, self.doc.page_count)
+        } else if let Some(link) = &self.hovered_link {
+            format!("{}  ·  {}/{}", link.display_label(), self.page, self.doc.page_count)
         } else {
             right_text.clone()
         };
@@ -1630,14 +1793,18 @@ impl App {
 
         if let Some(vp) = &self.viewport {
             vp.set_destination(self.logical_w.max(1), self.logical_h.max(1));
-        } else {
+        } else if surface.version() >= 3 {
             surface.set_buffer_scale((self.scale_120 / 120).max(1) as i32);
         }
 
         let wl_buf = self.buffers[slot_idx].wl_buf.as_ref().unwrap();
         self.buffers[slot_idx].busy = true;
         surface.attach(Some(wl_buf), 0, 0);
-        surface.damage_buffer(0, 0, pw as i32, ph as i32);
+        if surface.version() >= 4 {
+            surface.damage_buffer(0, 0, pw as i32, ph as i32);
+        } else {
+            surface.damage(0, 0, self.logical_w, self.logical_h);
+        }
         surface.frame(qh, ());
         surface.commit();
 
@@ -1718,11 +1885,8 @@ pub fn run(cfg: ViewerConfig) -> Result<(), String> {
         if app.doc.poll_completed() {
             app.dirty = true;
         }
-        if app.doc.check_file_changed() {
-            app.synctex = SyncTex::load_for_pdf(&app.doc.path);
-            app.clamp_scroll();
-            app.request_current_and_neighbors();
-            app.set_status("Reloaded");
+        if app.doc.check_file_changed(false) {
+            app.after_reload();
         }
 
         let waiting_resize = if let Some(t) = app.resize_settled_at {
@@ -1752,6 +1916,10 @@ pub fn run(cfg: ViewerConfig) -> Result<(), String> {
             false
         };
 
+        if app.status_msg.as_ref().is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(4)) {
+            app.status_msg = None;
+            app.dirty = true;
+        }
         app.draw_if_needed(&qh);
         let _ = conn.flush();
 
@@ -1889,9 +2057,19 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
             let (new_w, new_h) = if app.pending_w > 0 && app.pending_h > 0 {
                 (app.pending_w, app.pending_h)
             } else if !app.configured && app.bounds_w > 0 && app.bounds_h > 0 {
+                let sz = app.doc.page_size(1);
+                let aspect = (sz.width_pt / sz.height_pt.max(1.0)).clamp(0.5, 2.0);
                 let max_w = (app.bounds_w * 85 / 100).max(320);
                 let max_h = (app.bounds_h * 88 / 100).max(320);
-                (app.logical_w.min(max_w), app.logical_h.min(max_h))
+                let desired_h = max_h;
+                let desired_w = if aspect > 1.0 {
+                    ((desired_h as f64) * aspect + 48.0).round() as i32
+                } else {
+                    let by_aspect = ((desired_h as f64) * aspect + 48.0).round() as i32;
+                    let target_w = app.bounds_w * 60 / 100;
+                    by_aspect.max(target_w)
+                };
+                (desired_w.clamp(320, max_w), desired_h)
             } else {
                 (app.logical_w, app.logical_h)
             };
@@ -2056,6 +2234,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
             if let WEnum::Value(caps) = capabilities {
                 if caps.contains(wl_seat::Capability::Keyboard) && app.keyboard.is_none() {
                     app.keyboard = Some(seat.get_keyboard(qh, ()));
+                } else if !caps.contains(wl_seat::Capability::Keyboard)
+                    && let Some(kbd) = app.keyboard.take()
+                {
+                    app.reset_repeat();
+                    if kbd.version() >= 3 {
+                        kbd.release();
+                    }
                 }
                 if caps.contains(wl_seat::Capability::Pointer) && app.pointer.is_none() {
                     let ptr = seat.get_pointer(qh, ());
@@ -2069,7 +2254,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
                     if let Some(dev) = app.cursor_shape_dev.take() {
                         dev.destroy();
                     }
-                    ptr.release();
+                    if ptr.version() >= 3 {
+                        ptr.release();
+                    }
                     app.current_cursor = None;
                 }
             }
@@ -2186,6 +2373,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 if app.hovered_btn.take().is_some()
                     || app.pressed_btn.take().is_some()
                     || app.menu_hovered.take().is_some()
+                    || app.hovered_link.take().is_some()
                 {
                     app.dirty = true;
                 }
@@ -2216,30 +2404,36 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     }
                 }
                 if app.selecting {
-                    if let Some((anchor_page, anchor_idx)) = app.sel_anchor {
-                        if let Some((hit_page, hit_idx)) =
-                            app.hit_test_word(surface_x, surface_y, false)
-                            && hit_page == anchor_page
-                        {
-                            app.sel_dragged = true;
-                            let next = TextSelection {
-                                page: anchor_page,
-                                anchor: anchor_idx,
-                                focus: hit_idx,
-                            };
-                            if app.selection != Some(next) {
-                                app.selection = Some(next);
-                                app.dirty = true;
+                    let link_click_slop = app.pressed_link.as_ref().is_some_and(|(_, px, py)| {
+                        (surface_x - *px).hypot(surface_y - *py) < 5.0
+                    });
+                    if !link_click_slop {
+                        if let Some((anchor_page, anchor_idx)) = app.sel_anchor {
+                            if let Some((hit_page, hit_idx)) =
+                                app.hit_test_word(surface_x, surface_y, false)
+                                && hit_page == anchor_page
+                            {
+                                app.sel_dragged = true;
+                                let next = TextSelection {
+                                    page: anchor_page,
+                                    anchor: anchor_idx,
+                                    focus: hit_idx,
+                                };
+                                if app.selection != Some(next) {
+                                    app.selection = Some(next);
+                                    app.dirty = true;
+                                }
                             }
                         }
+                        app.set_cursor_shape(CursorShape::Text);
                     }
-                    app.set_cursor_shape(CursorShape::Text);
                 } else if app.dragging {
                     let dx = app.drag_last_x - surface_x;
                     let dy = app.drag_last_y - surface_y;
                     app.drag_last_x = surface_x;
                     app.drag_last_y = surface_y;
                     app.scroll_by(dx, dy);
+                    app.set_cursor_shape(CursorShape::Grabbing);
                 } else {
                     let zone = app.hit_test(surface_x, surface_y);
                     let hov = match zone {
@@ -2250,7 +2444,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         app.hovered_btn = hov;
                         app.dirty = true;
                     }
-                    let shape = if zone == HitZone::Client
+                    let hovered_link = if zone == HitZone::Client {
+                        app.hit_test_link(surface_x, surface_y)
+                    } else {
+                        None
+                    };
+                    if app.hovered_link != hovered_link {
+                        app.hovered_link = hovered_link;
+                        app.dirty = true;
+                    }
+                    let shape = if app.hovered_link.is_some() {
+                        CursorShape::Pointer
+                    } else if zone == HitZone::Client
                         && app.is_over_cached_word(surface_x, surface_y)
                     {
                         CursorShape::Text
@@ -2268,17 +2473,33 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_MIDDLE: u32 = 0x112;
+                const BTN_SIDE: u32 = 0x113;
+                const BTN_EXTRA: u32 = 0x114;
                 let pressed = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 if pressed {
                     app.last_input_serial = serial;
+                }
+                if button == BTN_SIDE {
+                    if pressed {
+                        app.jump_history_back();
+                    }
+                    return;
+                }
+                if button == BTN_EXTRA {
+                    if pressed {
+                        app.jump_history_forward();
+                    }
+                    return;
                 }
                 if button == BTN_MIDDLE {
                     if pressed {
                         app.dragging = true;
                         app.drag_last_x = app.pointer_x;
                         app.drag_last_y = app.pointer_y;
+                        app.set_cursor_shape(CursorShape::Grabbing);
                     } else {
                         app.dragging = false;
+                        app.set_cursor_shape(CursorShape::Default);
                     }
                     return;
                 }
@@ -2335,45 +2556,56 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             HitZone::Client => {}
                         }
                         let (px, py) = (app.pointer_x, app.pointer_y);
+                        app.pressed_link = None;
                         if (app.xkb.mods & MOD_CTRL) != 0 {
                             app.handle_inverse_click(px, py);
-                        } else if let Some((page, word_idx)) = app.hit_test_word(px, py, false) {
-                            let now = Instant::now();
-                            let is_dbl = app.last_text_click.is_some_and(|(t, p, idx)| {
-                                p == page
-                                    && idx == word_idx
-                                    && now.duration_since(t).as_millis() < DOUBLE_CLICK_MS
-                            });
-                            if is_dbl {
-                                app.last_text_click = None;
-                                app.selecting = false;
-                                app.sel_dragged = false;
-                                app.sel_anchor = None;
-                                app.selection = Some(TextSelection {
-                                    page,
-                                    anchor: word_idx,
-                                    focus: word_idx,
-                                });
-                                if let Some(txt) = app.selected_text() {
-                                    app.ps_copy_text(txt, serial, qh);
+                        } else {
+                            let link_hit = app.hit_test_link(px, py);
+                            if let Some(target) = link_hit {
+                                app.pressed_link = Some((target, px, py));
+                            }
+                            if let Some((page, word_idx)) = app.hit_test_word(px, py, true) {
+                                let now = Instant::now();
+                                let is_dbl = app.pressed_link.is_none()
+                                    && app.last_text_click.is_some_and(|(t, p, idx)| {
+                                        p == page
+                                            && idx == word_idx
+                                            && now.duration_since(t).as_millis() < DOUBLE_CLICK_MS
+                                    });
+                                if is_dbl {
+                                    app.last_text_click = None;
+                                    app.selecting = false;
+                                    app.sel_dragged = false;
+                                    app.sel_anchor = None;
+                                    app.selection = Some(TextSelection {
+                                        page,
+                                        anchor: word_idx,
+                                        focus: word_idx,
+                                    });
+                                    if let Some(txt) = app.selected_text() {
+                                        app.ps_copy_text(txt, serial, qh);
+                                    }
+                                    app.dirty = true;
+                                } else {
+                                    app.last_text_click = Some((now, page, word_idx));
+                                    app.selecting = true;
+                                    app.sel_dragged = false;
+                                    app.sel_anchor = Some((page, word_idx));
+                                    if app.selection.take().is_some() {
+                                        app.dirty = true;
+                                    }
                                 }
-                                app.dirty = true;
                             } else {
-                                app.last_text_click = Some((now, page, word_idx));
-                                app.selecting = true;
-                                app.sel_dragged = false;
-                                app.sel_anchor = Some((page, word_idx));
                                 if app.selection.take().is_some() {
                                     app.dirty = true;
                                 }
+                                if app.pressed_link.is_none() {
+                                    app.dragging = true;
+                                    app.drag_last_x = px;
+                                    app.drag_last_y = py;
+                                    app.set_cursor_shape(CursorShape::Grabbing);
+                                }
                             }
-                        } else {
-                            if app.selection.take().is_some() {
-                                app.dirty = true;
-                            }
-                            app.dragging = true;
-                            app.drag_last_x = px;
-                            app.drag_last_y = py;
                         }
                     } else {
                         if let Some(btn) = app.pressed_btn.take() {
@@ -2401,6 +2633,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                                 }
                             }
                         }
+                        let was_sel_dragged = app.sel_dragged;
                         if app.selecting {
                             app.selecting = false;
                             app.sel_anchor = None;
@@ -2411,7 +2644,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             }
                             app.sel_dragged = false;
                         }
-                        app.dragging = false;
+                        if let Some((target, press_x, press_y)) = app.pressed_link.take() {
+                            let dist = (app.pointer_x - press_x).hypot(app.pointer_y - press_y);
+                            if !was_sel_dragged && dist < 5.0 {
+                                app.last_text_click = None;
+                                app.open_link(target);
+                            }
+                        }
+                        if app.dragging {
+                            app.dragging = false;
+                            app.set_cursor_shape(CursorShape::Default);
+                        }
                     }
                 }
             }
@@ -2480,16 +2723,21 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
 impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     fn event(
         app: &mut Self,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if app.data_source.as_ref() != Some(source) {
+            return;
+        }
         match event {
             wl_data_source::Event::Send { fd, .. } => {
-                let mut f = std::fs::File::from(fd);
-                let _ = f.write_all(app.copy_data.as_bytes());
+                let text = app.copy_data.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+                });
             }
             wl_data_source::Event::Cancelled => {
                 app.d_uncopy();
@@ -2521,16 +2769,21 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> 
 impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> for App {
     fn event(
         app: &mut Self,
-        _: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        source: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
         event: zwp_primary_selection_source_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if app.ps_source.as_ref() != Some(source) {
+            return;
+        }
         match event {
             zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
-                let mut f = std::fs::File::from(fd);
-                let _ = f.write_all(app.ps_copy_data.as_bytes());
+                let text = app.ps_copy_data.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+                });
             }
             zwp_primary_selection_source_v1::Event::Cancelled => {
                 app.ps_uncopy();

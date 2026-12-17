@@ -11,7 +11,78 @@ use crate::pdf::RenderedPage;
 const FALLBACK_TTF: &[u8] = include_bytes!("fallback.ttf");
 
 pub const PAGE_BG_LIGHT: u32 = 0xFFFFFFFF;
-pub const PAGE_BG_DARK: u32 = 0xFF181A1D;
+pub const PAGE_BG_DARK: u32 = 0xFF1E1F22;
+
+const DARK_BG: (f32, f32, f32) = (30.0 / 255.0, 31.0 / 255.0, 34.0 / 255.0);
+const DARK_FG: (f32, f32, f32) = (220.0 / 255.0, 223.0 / 255.0, 228.0 / 255.0);
+const DARK_L_MIN: f32 = 31.0 / 255.0;
+const DARK_L_MAX: f32 = 223.0 / 255.0;
+
+#[inline]
+fn dark_ink_weight(l: f32) -> f32 {
+    1.0 - l.clamp(0.0, 1.0).powf(1.4)
+}
+
+#[inline]
+fn dark_gray_u32(v: u8) -> u32 {
+    let t = dark_ink_weight(v as f32 / 255.0);
+    let r = ((DARK_BG.0 + (DARK_FG.0 - DARK_BG.0) * t) * 255.0).round() as u32;
+    let g = ((DARK_BG.1 + (DARK_FG.1 - DARK_BG.1) * t) * 255.0).round() as u32;
+    let b = ((DARK_BG.2 + (DARK_FG.2 - DARK_BG.2) * t) * 255.0).round() as u32;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+fn build_dark_gray_lut() -> [u32; 256] {
+    let mut lut = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = dark_gray_u32(i as u8);
+        i += 1;
+    }
+    lut
+}
+
+#[inline]
+fn recolor_dark_rgb(r: u8, g: u8, b: u8, gray_lut: &[u32; 256]) -> u32 {
+    if r == g && g == b {
+        return gray_lut[r as usize];
+    }
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let l = 0.5 * (max + min);
+
+    let h = if max == rf {
+        (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+    } else if max == gf {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+
+    let l2 = DARK_L_MIN + (DARK_L_MAX - DARK_L_MIN) * dark_ink_weight(l);
+    let max_c = 1.0 - (2.0 * l2 - 1.0).abs();
+    let c = d.min(max_c) * 0.88;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = l2 - 0.5 * c;
+
+    let (r1, g1, b1) = match h as u8 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+
+    let ro = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let go = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let bo = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    0xFF00_0000 | (ro << 16) | (go << 8) | bo
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -159,8 +230,11 @@ pub struct ShmMemory {
 
 impl ShmMemory {
     pub fn allocate(width: usize, height: usize) -> Result<(Self, OwnedFd, usize), String> {
+        let size = width.checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n > 0 && n <= i32::MAX as usize)
+            .ok_or_else(|| format!("Invalid Wayland dimensions {width}x{height}"))?;
         let stride = width * 4;
-        let size = stride * height;
         let fd = unsafe { libc::memfd_create(c"vue-shm".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             return Err(format!(
@@ -905,6 +979,7 @@ pub fn blit_page(
     let rgb = &page.rgb;
     let sw = page.width;
     let sh = page.height;
+    let dark_lut = if invert { Some(build_dark_gray_lut()) } else { None };
 
     if sw == dst_w && sh == dst_h {
         // Fast 1:1 copy path.
@@ -915,14 +990,12 @@ pub fn blit_page(
             for px in x0..x1 {
                 let sx = (px as i32 - dst_x) as usize;
                 let si = srow + sx * 3;
-                let (mut r, mut g, mut b) = (rgb[si], rgb[si + 1], rgb[si + 2]);
-                if invert {
-                    r = 255 - r;
-                    g = 255 - g;
-                    b = 255 - b;
-                }
-                buf[drow + px] =
-                    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                let (r, g, b) = (rgb[si], rgb[si + 1], rgb[si + 2]);
+                buf[drow + px] = if let Some(ref lut) = dark_lut {
+                    recolor_dark_rgb(r, g, b, lut)
+                } else {
+                    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+                };
             }
         }
     } else {
@@ -960,26 +1033,24 @@ pub fn blit_page(
                 let w01 = wx0 * wy1;
                 let w11 = wx * wy1;
 
-                let mut r = (rgb[i00] as f32 * w00
+                let r = (rgb[i00] as f32 * w00
                     + rgb[i10] as f32 * w10
                     + rgb[i01] as f32 * w01
                     + rgb[i11] as f32 * w11) as u8;
-                let mut g = (rgb[i00 + 1] as f32 * w00
+                let g = (rgb[i00 + 1] as f32 * w00
                     + rgb[i10 + 1] as f32 * w10
                     + rgb[i01 + 1] as f32 * w01
                     + rgb[i11 + 1] as f32 * w11) as u8;
-                let mut b = (rgb[i00 + 2] as f32 * w00
+                let b = (rgb[i00 + 2] as f32 * w00
                     + rgb[i10 + 2] as f32 * w10
                     + rgb[i01 + 2] as f32 * w01
                     + rgb[i11 + 2] as f32 * w11) as u8;
 
-                if invert {
-                    r = 255 - r;
-                    g = 255 - g;
-                    b = 255 - b;
-                }
-                buf[drow + px] =
-                    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                buf[drow + px] = if let Some(ref lut) = dark_lut {
+                    recolor_dark_rgb(r, g, b, lut)
+                } else {
+                    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+                };
             }
         }
     }
@@ -1514,5 +1585,27 @@ mod tests {
                 vec![]
             )
         );
+    }
+
+    #[test]
+    fn recolor_dark_preserves_readability_and_hue() {
+        let lut = build_dark_gray_lut();
+        assert_eq!(recolor_dark_rgb(255, 255, 255, &lut), PAGE_BG_DARK);
+        assert_eq!(recolor_dark_rgb(0, 0, 0, &lut), 0xFFDC_DFE4);
+
+        // Dark blue link stays blue and bright on dark background.
+        let blue = recolor_dark_rgb(0, 0, 176, &lut);
+        let (br, bg, bb) = ((blue >> 16) & 0xFF, (blue >> 8) & 0xFF, blue & 0xFF);
+        assert!(bb > br + 80 && bb > bg + 80 && bb > 200);
+
+        // Near-white off-gray stays neutral dark without chroma blowup.
+        let near_white = recolor_dark_rgb(254, 255, 255, &lut);
+        let (nr, ng, nb) = (
+            (near_white >> 16) & 0xFF,
+            (near_white >> 8) & 0xFF,
+            near_white & 0xFF,
+        );
+        assert!(nr < 40 && ng < 40 && nb < 40);
+        assert!(nb.abs_diff(nr) < 5);
     }
 }

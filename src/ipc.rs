@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,20 +17,22 @@ pub enum IpcCommand {
 pub struct IpcServer {
     pub sock_path: PathBuf,
     listener: UnixListener,
+    inode: u64,
 }
 
 impl IpcServer {
     pub fn bind_for_pdf(pdf_path: &Path) -> Result<Self, String> {
         let sock_path = socket_path_for_pdf(pdf_path);
-        let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)
+        let listener = bind_socket(&sock_path)
             .map_err(|e| format!("Failed to bind IPC socket {}: {e}", sock_path.display()))?;
+        let inode = fs::symlink_metadata(&sock_path).map_err(|e| e.to_string())?.ino();
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("Failed to set IPC socket nonblocking: {e}"))?;
         Ok(Self {
             sock_path,
             listener,
+            inode,
         })
     }
 
@@ -54,7 +57,26 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.sock_path);
+        if fs::symlink_metadata(&self.sock_path).is_ok_and(|m| m.ino() == self.inode) {
+            let _ = fs::remove_file(&self.sock_path);
+        }
+    }
+}
+
+fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
+    use std::io::ErrorKind;
+    match UnixListener::bind(path) {
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_socket()
+                || !UnixStream::connect(path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+            {
+                return Err(e);
+            }
+            fs::remove_file(path)?;
+            UnixListener::bind(path)
+        }
+        result => result,
     }
 }
 
@@ -122,4 +144,24 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_replaces_stale_sockets() {
+        let path = env::temp_dir().join(format!("vue_bind_{}.sock", std::process::id()));
+        fs::write(&path, "keep").unwrap();
+        assert!(bind_socket(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+        fs::remove_file(&path).unwrap();
+        let listener = bind_socket(&path).unwrap();
+        assert!(bind_socket(&path).is_err());
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(listener);
+        drop(bind_socket(&path).unwrap());
+        fs::remove_file(path).unwrap();
+    }
 }

@@ -20,6 +20,7 @@ Installs `~/.local/bin/vue`, `~/.local/share/applications/vue.desktop`, and `~/.
   - **Forward search:** `vue --sync file.tex:42 doc.pdf` jumps an existing `vue` window to the target page and flashes a highlight over the line
   - **Inverse search:** `Ctrl+Click` anywhere on a PDF page jumps the linked `vmacs` instance (or `--synctex-editor` command) straight to the source `.tex` line
 - **Single-instance per PDF:** Re-running `vue doc.pdf` or `vue --sync ... doc.pdf` talks to the already-open window over a Unix socket instead of spawning duplicates
+- **Clickable PDF links:** External URLs open via `xdg-open`, internal links jump to the target page/offset with back/forward history (`Alt+Left` / `Alt+Right` or mouse side buttons), and hovered links preview in the status bar
 - **Async page prefetching, dark/invert mode (`i`), and text search (`/` or `C-s`)**
 
 ## Keybindings
@@ -35,5 +36,7 @@ Installs `~/.local/bin/vue`, `~/.local/share/applications/vue.desktop`, and `~/.
 | `/` or `C-s`, `n` / `N` | Search text, next / previous match |
 | `i` | Toggle dark/inverted mode |
 | `r` | Reload PDF and SyncTeX |
+| `Click` on link | Open external URL (`xdg-open`) or jump to internal PDF destination |
+| `Alt+Left` / `Alt+Right` | Jump back / forward in link history (also mouse back/forward buttons) |
 | `Ctrl+Click` | SyncTeX inverse search -> jump to source line |
 | `q` / `C-q` | Quit |
