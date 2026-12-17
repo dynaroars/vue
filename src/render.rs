@@ -230,7 +230,8 @@ pub struct ShmMemory {
 
 impl ShmMemory {
     pub fn allocate(width: usize, height: usize) -> Result<(Self, OwnedFd, usize), String> {
-        let size = width.checked_mul(height)
+        let size = width
+            .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
             .filter(|&n| n > 0 && n <= i32::MAX as usize)
             .ok_or_else(|| format!("Invalid Wayland dimensions {width}x{height}"))?;
@@ -336,11 +337,7 @@ fn gsettings_get(schema: &str, key: &str) -> Option<String> {
 }
 
 fn parse_pango_font(desc: &str) -> (String, Option<f32>) {
-    let mut tokens: Vec<&str> = desc
-        .trim()
-        .trim_matches('\'')
-        .split_whitespace()
-        .collect();
+    let mut tokens: Vec<&str> = desc.trim().trim_matches('\'').split_whitespace().collect();
     if tokens.is_empty() {
         return ("sans-serif".into(), None);
     }
@@ -506,7 +503,8 @@ impl CsdLayout {
         }
 
         let mut left_btns: Vec<CsdButton> = left_cfg.iter().copied().map(CsdButton::from).collect();
-        let mut right_btns: Vec<CsdButton> = right_cfg.iter().copied().map(CsdButton::from).collect();
+        let mut right_btns: Vec<CsdButton> =
+            right_cfg.iter().copied().map(CsdButton::from).collect();
         if left_btns.is_empty() {
             left_btns.push(CsdButton::Menu);
         } else if right_btns.is_empty() {
@@ -658,35 +656,75 @@ impl MenuLayout {
         let items = [
             (
                 MenuAction::ZoomDec,
-                Rect { x: left_ctrl_x, y: ctrl_y(row_ys[0]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: left_ctrl_x,
+                    y: ctrl_y(row_ys[0]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::ZoomInc,
-                Rect { x: right_ctrl_x, y: ctrl_y(row_ys[0]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: right_ctrl_x,
+                    y: ctrl_y(row_ys[0]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::FitPrev,
-                Rect { x: left_ctrl_x, y: ctrl_y(row_ys[1]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: left_ctrl_x,
+                    y: ctrl_y(row_ys[1]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::FitNext,
-                Rect { x: right_ctrl_x, y: ctrl_y(row_ys[1]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: right_ctrl_x,
+                    y: ctrl_y(row_ys[1]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::PagePrev,
-                Rect { x: left_ctrl_x, y: ctrl_y(row_ys[2]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: left_ctrl_x,
+                    y: ctrl_y(row_ys[2]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::PageNext,
-                Rect { x: right_ctrl_x, y: ctrl_y(row_ys[2]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: right_ctrl_x,
+                    y: ctrl_y(row_ys[2]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::ThemePrev,
-                Rect { x: left_ctrl_x, y: ctrl_y(row_ys[3]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: left_ctrl_x,
+                    y: ctrl_y(row_ys[3]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::ThemeNext,
-                Rect { x: right_ctrl_x, y: ctrl_y(row_ys[3]), w: ctrl_w, h: ctrl_h },
+                Rect {
+                    x: right_ctrl_x,
+                    y: ctrl_y(row_ys[3]),
+                    w: ctrl_w,
+                    h: ctrl_h,
+                },
             ),
             (
                 MenuAction::Reload,
@@ -837,14 +875,13 @@ impl UiFont {
         buf: &mut [u32],
         buf_w: usize,
         buf_h: usize,
-        mut x: i32,
-        y: i32,
+        (mut x, y): (i32, i32),
         text: &str,
         fg: u32,
     ) {
-        let fg_r = ((fg >> 16) & 0xff) as u32;
-        let fg_g = ((fg >> 8) & 0xff) as u32;
-        let fg_b = (fg & 0xff) as u32;
+        let fg_r = (fg >> 16) & 0xff;
+        let fg_g = (fg >> 8) & 0xff;
+        let fg_b = fg & 0xff;
         let cw = self.cwidth;
         let ch_h = self.cheight;
 
@@ -896,16 +933,17 @@ pub fn fill_rect(
     buf: &mut [u32],
     buf_w: usize,
     buf_h: usize,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    (x, y): (i32, i32),
+    (w, h): (i32, i32),
     color: u32,
 ) {
     let x0 = x.max(0) as usize;
     let y0 = y.max(0) as usize;
     let x1 = (x + w).min(buf_w as i32).max(0) as usize;
     let y1 = (y + h).min(buf_h as i32).max(0) as usize;
+    if x0 >= x1 {
+        return;
+    }
     for py in y0..y1 {
         let row = py * buf_w;
         buf[row + x0..row + x1].fill(color);
@@ -916,10 +954,8 @@ pub fn blend_rect(
     buf: &mut [u32],
     buf_w: usize,
     buf_h: usize,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    (x, y): (i32, i32),
+    (w, h): (i32, i32),
     color_rgb: u32,
     alpha: u8,
 ) {
@@ -979,7 +1015,11 @@ pub fn blit_page(
     let rgb = &page.rgb;
     let sw = page.width;
     let sh = page.height;
-    let dark_lut = if invert { Some(build_dark_gray_lut()) } else { None };
+    let dark_lut = if invert {
+        Some(build_dark_gray_lut())
+    } else {
+        None
+    };
 
     if sw == dst_w && sh == dst_h {
         // Fast 1:1 copy path.
@@ -1113,10 +1153,8 @@ fn draw_line(
     buf: &mut [u32],
     buf_w: usize,
     buf_h: usize,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+    (x0, y0): (i32, i32),
+    (x1, y1): (i32, i32),
     thickness: i32,
     color: u32,
 ) {
@@ -1132,6 +1170,32 @@ fn draw_line(
                 if px >= 0 && py >= 0 && (px as usize) < buf_w && (py as usize) < buf_h {
                     buf[py as usize * buf_w + px as usize] = color;
                 }
+            }
+        }
+    }
+}
+
+fn round_top_corners(buf: &mut [u32], width: usize, height: usize, bw: usize, border: u32) {
+    let radius = (height / 3).min(width / 2);
+    let center = radius as f32 - 0.5;
+    for y in 0..radius {
+        for x in 0..radius {
+            let dx = center - x as f32;
+            let dy = center - y as f32;
+            let depth = radius as f32 + 0.5 - (dx * dx + dy * dy).sqrt();
+            if depth >= bw as f32 + 1.0 {
+                break;
+            }
+            // Keep the curved border and its antialiased edge premultiplied for Wayland.
+            let inside = (depth - bw as f32).clamp(0.0, 1.0);
+            let rim = depth.clamp(0.0, 1.0) - inside;
+            for col in [x, width - 1 - x] {
+                let pixel = &mut buf[y * width + col];
+                let bg = pixel.to_le_bytes();
+                let edge = border.to_le_bytes();
+                *pixel = u32::from_le_bytes(std::array::from_fn(|i| {
+                    (bg[i] as f32 * inside + edge[i] as f32 * rim).round() as u8
+                }));
             }
         }
     }
@@ -1177,26 +1241,23 @@ pub fn draw_csd(
     let close_hover = rgb_u32(close_hover_rgb);
     let close_press = rgb_u32(close_press_rgb);
 
-    fill_rect(buf, buf_w, buf_h, 0, 0, buf_w as i32, th as i32, bar_bg);
+    fill_rect(buf, buf_w, buf_h, (0, 0), (buf_w as i32, th as i32), bar_bg);
     if th >= 2 {
         let div_h = bw.max(1);
         fill_rect(
             buf,
             buf_w,
             buf_h,
-            0,
-            (th - div_h) as i32,
-            buf_w as i32,
-            div_h as i32,
+            (0, (th - div_h) as i32),
+            (buf_w as i32, div_h as i32),
             divider_col,
         );
     }
 
     let btn_w = style.btn_w;
-    let stroke = (((th + 12) / 24) as i32).max(1);
-    let icon_sz = ((th * 30) / 100).max(8);
-    let half_ic = (icon_sz / 2) as i32;
-    let pill_r = ((th.min(btn_w) * 34) / 100).max(7) as i32;
+    let stroke = ((th + 14) / 30).max(1) as i32;
+    let half_ic = (th / 9).max(3) as i32;
+    let pill_r = (th.min(btn_w) / 3) as i32;
 
     for &(btn, bx) in &style.layout.buttons {
         if bx >= buf_w {
@@ -1221,20 +1282,26 @@ pub fn draw_csd(
 
         match btn {
             CsdButton::Menu => {
-                let dy = (half_ic * 2 / 3).max(3);
-                draw_line(buf, buf_w, buf_h, cx - half_ic, cy - dy, cx + half_ic, cy - dy, stroke, fg);
-                draw_line(buf, buf_w, buf_h, cx - half_ic, cy, cx + half_ic, cy, stroke, fg);
-                draw_line(buf, buf_w, buf_h, cx - half_ic, cy + dy, cx + half_ic, cy + dy, stroke, fg);
+                let half_width = (th / 6) as i32;
+                for y in [cy - half_ic, cy, cy + half_ic] {
+                    draw_line(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        (cx - half_width, y),
+                        (cx + half_width, y),
+                        stroke,
+                        fg,
+                    );
+                }
             }
             CsdButton::Minimize => {
                 draw_line(
                     buf,
                     buf_w,
                     buf_h,
-                    cx - half_ic,
-                    cy + half_ic / 2,
-                    cx + half_ic,
-                    cy + half_ic / 2,
+                    (cx - half_ic, cy + half_ic / 2),
+                    (cx + half_ic, cy + half_ic / 2),
                     stroke,
                     fg,
                 );
@@ -1247,26 +1314,74 @@ pub fn draw_csd(
                     let fy0 = cy - s + off / 2;
                     let fx1 = cx + s - off / 2;
                     let fy1 = cy + s;
-                    draw_line(buf, buf_w, buf_h, fx0, fy0, fx1, fy0, stroke, fg);
-                    draw_line(buf, buf_w, buf_h, fx0, fy1, fx1, fy1, stroke, fg);
-                    draw_line(buf, buf_w, buf_h, fx0, fy0, fx0, fy1, stroke, fg);
-                    draw_line(buf, buf_w, buf_h, fx1, fy0, fx1, fy1, stroke, fg);
+                    draw_line(buf, buf_w, buf_h, (fx0, fy0), (fx1, fy0), stroke, fg);
+                    draw_line(buf, buf_w, buf_h, (fx0, fy1), (fx1, fy1), stroke, fg);
+                    draw_line(buf, buf_w, buf_h, (fx0, fy0), (fx0, fy1), stroke, fg);
+                    draw_line(buf, buf_w, buf_h, (fx1, fy0), (fx1, fy1), stroke, fg);
                     let bx0 = fx0 + off;
                     let by0 = fy0 - off;
                     let bx1 = fx1 + off;
                     let by1 = fy1 - off;
-                    draw_line(buf, buf_w, buf_h, bx0, by0, bx1, by0, stroke, fg);
-                    draw_line(buf, buf_w, buf_h, bx1, by0, bx1, by1, stroke, fg);
+                    draw_line(buf, buf_w, buf_h, (bx0, by0), (bx1, by0), stroke, fg);
+                    draw_line(buf, buf_w, buf_h, (bx1, by0), (bx1, by1), stroke, fg);
                 } else {
-                    draw_line(buf, buf_w, buf_h, cx - half_ic, cy - half_ic, cx + half_ic, cy - half_ic, stroke, fg);
-                    draw_line(buf, buf_w, buf_h, cx - half_ic, cy + half_ic, cx + half_ic, cy + half_ic, stroke, fg);
-                    draw_line(buf, buf_w, buf_h, cx - half_ic, cy - half_ic, cx - half_ic, cy + half_ic, stroke, fg);
-                    draw_line(buf, buf_w, buf_h, cx + half_ic, cy - half_ic, cx + half_ic, cy + half_ic, stroke, fg);
+                    draw_line(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        (cx - half_ic, cy - half_ic),
+                        (cx + half_ic, cy - half_ic),
+                        stroke,
+                        fg,
+                    );
+                    draw_line(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        (cx - half_ic, cy + half_ic),
+                        (cx + half_ic, cy + half_ic),
+                        stroke,
+                        fg,
+                    );
+                    draw_line(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        (cx - half_ic, cy - half_ic),
+                        (cx - half_ic, cy + half_ic),
+                        stroke,
+                        fg,
+                    );
+                    draw_line(
+                        buf,
+                        buf_w,
+                        buf_h,
+                        (cx + half_ic, cy - half_ic),
+                        (cx + half_ic, cy + half_ic),
+                        stroke,
+                        fg,
+                    );
                 }
             }
             CsdButton::Close => {
-                draw_line(buf, buf_w, buf_h, cx - half_ic, cy - half_ic, cx + half_ic, cy + half_ic, stroke, fg);
-                draw_line(buf, buf_w, buf_h, cx + half_ic, cy - half_ic, cx - half_ic, cy + half_ic, stroke, fg);
+                draw_line(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    (cx - half_ic, cy - half_ic),
+                    (cx + half_ic, cy + half_ic),
+                    stroke,
+                    fg,
+                );
+                draw_line(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    (cx + half_ic, cy - half_ic),
+                    (cx - half_ic, cy + half_ic),
+                    stroke,
+                    fg,
+                );
             }
         }
     }
@@ -1297,7 +1412,9 @@ pub fn draw_csd(
         let info_w: f32 = glyphs.iter().map(|(m, _)| m.advance_width).sum();
         let max_info_w = ((avail_right - text_margin) as f32) * 0.65;
         if info_w <= max_info_w {
-            let info_x0 = (avail_right as f32 - info_w).floor().max(text_margin as f32) as usize;
+            let info_x0 = (avail_right as f32 - info_w)
+                .floor()
+                .max(text_margin as f32) as usize;
             let info_col = rgb_u32(blend_rgb_50(icon_rgb, bar_rgb));
             let baseline = if let Some(lm) = ui_font.horizontal_line_metrics(info_px) {
                 (th as f32 + lm.ascent + lm.descent) / 2.0
@@ -1346,8 +1463,7 @@ pub fn draw_csd(
         let total_w: f32 = glyphs.iter().map(|(m, _)| m.advance_width).sum();
         let max_w = (avail_right - text_margin) as f32;
         let mut pen_x = if total_w <= max_w {
-            ((buf_w as f32 - total_w) / 2.0)
-                .clamp(text_margin as f32, avail_right as f32 - total_w)
+            ((buf_w as f32 - total_w) / 2.0).clamp(text_margin as f32, avail_right as f32 - total_w)
         } else {
             text_margin as f32
         };
@@ -1383,10 +1499,25 @@ pub fn draw_csd(
 
     if bw > 0 {
         let bw_i = bw as i32;
-        fill_rect(buf, buf_w, buf_h, 0, 0, buf_w as i32, bw_i, border_col);
-        fill_rect(buf, buf_w, buf_h, 0, buf_h.saturating_sub(bw) as i32, buf_w as i32, bw_i, border_col);
-        fill_rect(buf, buf_w, buf_h, 0, 0, bw_i, buf_h as i32, border_col);
-        fill_rect(buf, buf_w, buf_h, buf_w.saturating_sub(bw) as i32, 0, bw_i, buf_h as i32, border_col);
+        fill_rect(buf, buf_w, buf_h, (0, 0), (buf_w as i32, bw_i), border_col);
+        fill_rect(
+            buf,
+            buf_w,
+            buf_h,
+            (0, buf_h.saturating_sub(bw) as i32),
+            (buf_w as i32, bw_i),
+            border_col,
+        );
+        fill_rect(buf, buf_w, buf_h, (0, 0), (bw_i, buf_h as i32), border_col);
+        fill_rect(
+            buf,
+            buf_w,
+            buf_h,
+            (buf_w.saturating_sub(bw) as i32, 0),
+            (bw_i, buf_h as i32),
+            border_col,
+        );
+        round_top_corners(buf, buf_w, th, bw, border_col);
     }
 }
 
@@ -1484,11 +1615,46 @@ pub fn draw_menu(
     let border_px = rgb_u32(border_rgb);
     let p = layout.panel;
 
-    fill_rect(buf, buf_w, buf_h, p.x as i32, p.y as i32, p.w as i32, p.h as i32, panel_px);
-    fill_rect(buf, buf_w, buf_h, p.x as i32, p.y as i32, p.w as i32, 1, border_px);
-    fill_rect(buf, buf_w, buf_h, p.x as i32, (p.y + p.h.saturating_sub(1)) as i32, p.w as i32, 1, border_px);
-    fill_rect(buf, buf_w, buf_h, p.x as i32, p.y as i32, 1, p.h as i32, border_px);
-    fill_rect(buf, buf_w, buf_h, (p.x + p.w.saturating_sub(1)) as i32, p.y as i32, 1, p.h as i32, border_px);
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        (p.x as i32, p.y as i32),
+        (p.w as i32, p.h as i32),
+        panel_px,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        (p.x as i32, p.y as i32),
+        (p.w as i32, 1),
+        border_px,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        (p.x as i32, (p.y + p.h.saturating_sub(1)) as i32),
+        (p.w as i32, 1),
+        border_px,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        (p.x as i32, p.y as i32),
+        (1, p.h as i32),
+        border_px,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        ((p.x + p.w.saturating_sub(1)) as i32, p.y as i32),
+        (1, p.h as i32),
+        border_px,
+    );
 
     let labels = ["Zoom", "Fit", "Page", "Theme"];
     for (i, label) in labels.iter().enumerate() {
@@ -1498,7 +1664,17 @@ pub fn draw_menu(
             w: layout.value_x.saturating_sub(p.x + layout.pad),
             h: layout.row_h,
         };
-        draw_ui_text(buf, buf_w, buf_h, fonts, label, layout.font_px, r, false, view.fg);
+        draw_ui_text(
+            buf,
+            buf_w,
+            buf_h,
+            fonts,
+            label,
+            layout.font_px,
+            r,
+            false,
+            view.fg,
+        );
     }
 
     let zoom_txt = format!("{}%", view.zoom_pct);
@@ -1517,10 +1693,24 @@ pub fn draw_menu(
             w: layout.value_w,
             h: layout.row_h,
         };
-        draw_ui_text(buf, buf_w, buf_h, fonts, val, layout.font_px, r, true, view.fg);
+        draw_ui_text(
+            buf,
+            buf_w,
+            buf_h,
+            fonts,
+            val,
+            layout.font_px,
+            r,
+            true,
+            view.fg,
+        );
     }
 
-    let reload_label = if view.reloaded { "Reloaded!" } else { "Reload PDF" };
+    let reload_label = if view.reloaded {
+        "Reloaded!"
+    } else {
+        "Reload PDF"
+    };
 
     for &(act, rect) in &layout.items {
         let hovered = view.hovered == Some(act);
@@ -1534,20 +1724,54 @@ pub fn draw_menu(
                 (if hovered { btn_hover_rgb } else { btn_rgb }, view.fg, ">")
             }
             MenuAction::Reload => (
-                if hovered { reload_hover_rgb } else { reload_rgb },
+                if hovered {
+                    reload_hover_rgb
+                } else {
+                    reload_rgb
+                },
                 Rgb(255, 255, 255),
                 reload_label,
             ),
         };
         let bg_px = rgb_u32(bg_c);
-        fill_rect(buf, buf_w, buf_h, rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32, bg_px);
-        draw_ui_text(buf, buf_w, buf_h, fonts, text, layout.font_px, rect, true, fg_c);
+        fill_rect(
+            buf,
+            buf_w,
+            buf_h,
+            (rect.x as i32, rect.y as i32),
+            (rect.w as i32, rect.h as i32),
+            bg_px,
+        );
+        draw_ui_text(
+            buf,
+            buf_w,
+            buf_h,
+            fonts,
+            text,
+            layout.font_px,
+            rect,
+            true,
+            fg_c,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_corners_preserve_premultiplied_alpha_and_content() {
+        let mut pixels = [u32::MAX; 24 * 13];
+        round_top_corners(&mut pixels, 24, 12, 1, u32::MAX);
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[1], pixels[22]);
+        let alpha = pixels[1] >> 24;
+        assert!((1..255).contains(&alpha));
+        assert_eq!(pixels[1], alpha * 0x01010101);
+        assert_eq!(pixels[12], u32::MAX);
+        assert_eq!(pixels[12 * 24], u32::MAX);
+    }
 
     #[test]
     fn parses_pango_font_descriptions() {
@@ -1607,5 +1831,14 @@ mod tests {
         );
         assert!(nr < 40 && ng < 40 && nb < 40);
         assert!(nb.abs_diff(nr) < 5);
+    }
+
+    #[test]
+    fn clips_rectangles_outside_the_right_edge() {
+        let mut pixels = [0; 6];
+        fill_rect(&mut pixels, 3, 2, (4, 0), (2, 2), 1);
+        assert_eq!(pixels, [0; 6]);
+        fill_rect(&mut pixels, 3, 2, (2, 0), (2, 2), 1);
+        assert_eq!(pixels, [0, 0, 1, 0, 0, 1]);
     }
 }

@@ -8,7 +8,9 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Proxy, Dispatch, QueueHandle, WEnum, delegate_noop, event_created_child};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
@@ -26,7 +28,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::ipc::{IpcCommand, IpcServer, send_to_vmacs};
-use crate::pdf::{LinkTarget, PdfDoc, join_selected_words};
+use crate::pdf::{LinkTarget, PdfDoc, SearchMatch, join_selected_words};
 use crate::render::{
     CsdButton, CsdLayout, CsdStyle, DesktopUi, MenuAction, MenuLayout, MenuView, PAGE_BG_DARK,
     PAGE_BG_LIGHT, ShmMemory, Theme, UiFont, blend_rect, blit_page, detect_color_scheme,
@@ -80,6 +82,46 @@ struct PageBox {
     h: usize,
     dpi: u32,
 }
+
+fn scroll_thumb(view: usize, total: usize, offset: f64, scale: f64) -> Option<(i32, i32)> {
+    if total <= view || view == 0 {
+        return None;
+    }
+    let height = (view as f64 * view as f64 / total as f64)
+        .max(24.0 * scale)
+        .min(view as f64)
+        .round();
+    let progress = (offset * scale / (total - view) as f64).clamp(0.0, 1.0);
+    Some((
+        ((view as f64 - height) * progress).round() as i32,
+        height as i32,
+    ))
+}
+
+struct Scrollbar {
+    top: i32,
+    height: i32,
+    travel: f64,
+    max_scroll: f64,
+}
+
+impl Scrollbar {
+    fn grab(&self, y: f64) -> f64 {
+        let fraction = (y - self.top as f64) / self.height as f64;
+        if (0.0..=1.0).contains(&fraction) {
+            fraction
+        } else {
+            0.5
+        }
+    }
+
+    fn target(&self, y: f64, grab: f64) -> f64 {
+        ((y - grab * self.height as f64) / self.travel).clamp(0.0, 1.0) * self.max_scroll
+    }
+}
+
+const SCROLL_HOLD_MS: u128 = 750;
+const SCROLL_END_MS: u128 = 1000;
 
 struct RepeatState {
     delay_ms: i32,
@@ -174,13 +216,16 @@ pub struct App {
     zoom: f64, // multiplier on 72pt -> logical px (1.0 = 96dpi logical)
     scroll_x: f64,
     scroll_y: f64,
+    last_scroll: Option<Instant>,
+    scroll_hover: bool,
+    scroll_grab: Option<f64>,
     invert: bool,
 
     // Search & prompt
     prompt: PromptMode,
     prompt_buf: String,
     search_query: String,
-    search_matches: Vec<usize>,
+    search_matches: Vec<SearchMatch>,
     search_idx: usize,
 
     // Status message & SyncTeX highlight
@@ -209,7 +254,8 @@ pub struct App {
     data_device: Option<wl_data_device::WlDataDevice>,
     data_source: Option<wl_data_source::WlDataSource>,
     copy_data: String,
-    ps_device_mgr: Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+    ps_device_mgr:
+        Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
     ps_device: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     ps_source: Option<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
     ps_copy_data: String,
@@ -297,6 +343,9 @@ impl App {
             zoom: 1.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            last_scroll: None,
+            scroll_hover: false,
+            scroll_grab: None,
             invert: cfg.invert,
             prompt: PromptMode::None,
             prompt_buf: String::new(),
@@ -408,9 +457,7 @@ impl App {
 
     fn csd_h_logical(&self) -> i32 {
         if self.csd_active() {
-            (self.ui.titlebar_font_px * 1.75)
-                .round()
-                .clamp(28.0, 40.0) as i32
+            (self.ui.titlebar_font_px * 2.4).round().clamp(36.0, 48.0) as i32
         } else {
             0
         }
@@ -441,6 +488,61 @@ impl App {
             &self.ui.buttons_left,
             &self.ui.buttons_right,
         )
+    }
+
+    // Keep the scrollbar just inside the window resize handle.
+    fn scroll_right(&self) -> i32 {
+        self.phys_w() as i32
+            - if self.csd_active() && !self.maximized {
+                self.scale_px(CSD_RESIZE_GRAB).max(4)
+            } else {
+                0
+            }
+    }
+
+    fn scrollbar(&self, total: usize) -> Option<Scrollbar> {
+        let (_, _, _, view) = self.viewport_rect_phys();
+        let scale = self.scale_f();
+        let (top, height) = scroll_thumb(view, total, self.scroll_y, scale)?;
+        let travel = view as f64 - height as f64;
+        (travel > 0.0).then_some(Scrollbar {
+            top,
+            height,
+            travel,
+            max_scroll: (total - view) as f64 / scale,
+        })
+    }
+
+    fn scroll_pointer_y(&self) -> f64 {
+        self.pointer_y * self.scale_f() - self.csd_h_phys() as f64
+    }
+
+    fn update_scroll_hover(&mut self) -> Option<Scrollbar> {
+        let x = self.pointer_x * self.scale_f();
+        let right = self.scroll_right();
+        let y = self.scroll_pointer_y();
+        let bar = if x >= (right - self.scale_px(14)) as f64
+            && x < right as f64
+            && y >= 0.0
+            && y < self.viewport_rect_phys().3 as f64
+            && self.hit_test(self.pointer_x, self.pointer_y) == HitZone::Client
+            && !self.menu_open
+        {
+            self.scrollbar(self.doc_layout().1)
+        } else {
+            None
+        };
+        if self.scroll_hover != bar.is_some() {
+            self.scroll_hover = bar.is_some();
+            self.dirty = true;
+            if self.scroll_hover {
+                self.hovered_link = None;
+                self.hovered_btn = None;
+            } else {
+                self.last_scroll = Some(Instant::now());
+            }
+        }
+        bar
     }
 
     fn hit_test(&self, lx: f64, ly: f64) -> HitZone {
@@ -568,9 +670,7 @@ impl App {
     fn viewport_rect_phys(&self) -> (usize, usize, usize, usize) {
         let bw = self.csd_border_phys();
         let top = self.csd_h_phys();
-        let bot = self
-            .phys_h()
-            .saturating_sub(self.status_h_phys() + bw);
+        let bot = self.phys_h().saturating_sub(self.status_h_phys() + bw);
         let w = self.phys_w().saturating_sub(bw * 2);
         let h = bot.saturating_sub(top);
         (bw, top, w, h)
@@ -594,7 +694,9 @@ impl App {
             return None;
         }
         let top_y = self.csd_h_phys();
-        let ui_scale = (self.scale_120 as f32 * self.ui.text_scale).round().max(60.0) as i32;
+        let ui_scale = (self.scale_120 as f32 * self.ui.text_scale)
+            .round()
+            .max(60.0) as i32;
         MenuLayout::compute(self.phys_w(), self.phys_h(), top_y, ui_scale)
     }
 
@@ -723,13 +825,16 @@ impl App {
         }
         let sz = self.doc.page_size(self.page);
         let (pages, _, _) = self.doc_layout();
-        let pb = pages.get(self.page.saturating_sub(1)).copied().unwrap_or(PageBox {
-            page: 1,
-            top_y: 0,
-            w: 100,
-            h: 100,
-            dpi: 96,
-        });
+        let pb = pages
+            .get(self.page.saturating_sub(1))
+            .copied()
+            .unwrap_or(PageBox {
+                page: 1,
+                top_y: 0,
+                w: 100,
+                h: 100,
+                dpi: 96,
+            });
         let eff = ((pb.w as f64) / sz.width_pt) / ((96.0 / 72.0) * self.scale_f());
         (eff * 100.0).round().max(1.0) as u32
     }
@@ -780,6 +885,36 @@ impl App {
         }
     }
 
+    fn show_match(&mut self, index: usize) {
+        let hit = &self.search_matches[index];
+        let (pages, _, max_w) = self.doc_layout();
+        let pb = &pages[hit.page - 1];
+        let sz = self.doc.page_size(hit.page);
+        let (_, _, vw, vh) = self.viewport_rect_phys();
+        let words = self.doc.cached_page_words(hit.page).unwrap();
+        let (mut left, mut top, mut right, mut bottom) =
+            (sz.width_pt, sz.height_pt, 0.0_f64, 0.0_f64);
+        for (x, y, w, h) in hit.rects(words) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + w);
+            bottom = bottom.max(y + h);
+        }
+        let x = (max_w - pb.w) as f64 / 2.0 + (left + right) * 0.5 * pb.w as f64 / sz.width_pt;
+        let y = pb.top_y as f64 + (top + bottom) * 0.5 * pb.h as f64 / sz.height_pt;
+        self.scroll_x = (x - vw as f64 / 2.0) / self.scale_f();
+        self.scroll_y = (y - vh as f64 / 2.0) / self.scale_f();
+        self.search_idx = index;
+        self.clamp_scroll();
+        self.request_current_and_neighbors();
+        self.set_status(format!(
+            "Match {}/{} for \"{}\"",
+            index + 1,
+            self.search_matches.len(),
+            self.search_query
+        ));
+    }
+
     fn goto_page(&mut self, p: usize) {
         let clamped = p.clamp(1, self.doc.page_count.max(1));
         let (pages, _, _) = self.doc_layout();
@@ -789,6 +924,7 @@ impl App {
             .map(|pb| (pb.top_y - pad).max(0) as f64 / self.scale_f())
             .unwrap_or(0.0);
         self.page = clamped;
+        self.last_scroll = Some(Instant::now());
         self.scroll_y = target_y;
         self.scroll_x = 0.0;
         self.clamp_scroll();
@@ -808,6 +944,7 @@ impl App {
         if (new_x - self.scroll_x).abs() > 0.01 || (new_y - self.scroll_y).abs() > 0.01 {
             let old_page = self.page;
             self.scroll_x = new_x;
+            self.last_scroll = Some(Instant::now());
             self.scroll_y = new_y;
             self.sync_current_page(&pages);
             if self.page != old_page {
@@ -869,6 +1006,7 @@ impl App {
         self.hovered_link = None;
         self.pressed_link = None;
         self.highlight = None;
+        self.search_query.clear();
         self.search_matches.clear();
         self.search_idx = 0;
         self.synctex = SyncTex::load_for_pdf(&self.doc.path);
@@ -1218,19 +1356,17 @@ impl App {
         if let Some(sock) = &self.vmacs_sock {
             sent = send_to_vmacs(sock, &inv.file, inv.line);
         }
-        if !sent {
-            if let Some(tpl) = &self.synctex_editor {
-                let cmd_str = tpl
-                    .replace("%f", &inv.file.to_string_lossy())
-                    .replace("%l", &inv.line.to_string());
-                let _ = Command::new("sh")
-                    .args(["-c", &cmd_str])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                sent = true;
-            }
+        if !sent && let Some(tpl) = &self.synctex_editor {
+            let cmd_str = tpl
+                .replace("%f", &inv.file.to_string_lossy())
+                .replace("%l", &inv.line.to_string());
+            let _ = Command::new("sh")
+                .args(["-c", &cmd_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            sent = true;
         }
 
         let fname = inv
@@ -1271,16 +1407,12 @@ impl App {
                     self.prompt = PromptMode::None;
                     match mode {
                         PromptMode::Search => {
-                            self.search_query = input;
+                            self.search_query = input.trim().to_owned();
                             self.search_matches = self.doc.search(&self.search_query);
                             self.search_idx = 0;
-                            if let Some(&p) = self.search_matches.first() {
-                                self.goto_page(p);
-                                self.set_status(format!(
-                                    "Match 1/{} for \"{}\"",
-                                    self.search_matches.len(),
-                                    self.search_query
-                                ));
+                            self.status_msg = None;
+                            if !self.search_matches.is_empty() {
+                                self.show_match(0);
                             } else if !self.search_query.is_empty() {
                                 self.set_status(format!("No match for \"{}\"", self.search_query));
                             }
@@ -1303,13 +1435,13 @@ impl App {
                         self.prompt = PromptMode::None;
                         self.prompt_buf.clear();
                         self.dirty = true;
-                    } else if !ctrl && !alt {
-                        if let Some(c) = ch {
-                            if !c.is_control() {
-                                self.prompt_buf.push(c);
-                                self.dirty = true;
-                            }
-                        }
+                    } else if !ctrl
+                        && !alt
+                        && let Some(c) = ch
+                        && !c.is_control()
+                    {
+                        self.prompt_buf.push(c);
+                        self.dirty = true;
                     }
                 }
             }
@@ -1403,7 +1535,13 @@ impl App {
             keys::HOME => self.goto_page(1),
             keys::END => self.goto_page(self.doc.page_count),
             keys::ESCAPE => {
-                if self.selection.take().is_some() {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.search_matches.clear();
+                    self.search_idx = 0;
+                    self.status_msg = None;
+                    self.dirty = true;
+                } else if self.selection.take().is_some() {
                     self.dirty = true;
                 }
             }
@@ -1424,35 +1562,12 @@ impl App {
                 Some('l') => self.scroll_by(80.0, 0.0),
                 Some('h') => self.scroll_by(-80.0, 0.0),
                 Some(' ') => self.goto_page(self.page + 1),
-                Some('n') => {
-                    if !self.search_matches.is_empty() {
-                        self.search_idx = (self.search_idx + 1) % self.search_matches.len();
-                        let p = self.search_matches[self.search_idx];
-                        self.goto_page(p);
-                        self.set_status(format!(
-                            "Match {}/{} for \"{}\"",
-                            self.search_idx + 1,
-                            self.search_matches.len(),
-                            self.search_query
-                        ));
-                    } else {
-                        self.goto_page(self.page + 1);
-                    }
+                Some('n' | 'N') if !self.search_matches.is_empty() => {
+                    let count = self.search_matches.len();
+                    let step = if ch == Some('n') { 1 } else { count - 1 };
+                    self.show_match((self.search_idx + step) % count);
                 }
-                Some('N') => {
-                    if !self.search_matches.is_empty() {
-                        self.search_idx = (self.search_idx + self.search_matches.len() - 1)
-                            % self.search_matches.len();
-                        let p = self.search_matches[self.search_idx];
-                        self.goto_page(p);
-                        self.set_status(format!(
-                            "Match {}/{} for \"{}\"",
-                            self.search_idx + 1,
-                            self.search_matches.len(),
-                            self.search_query
-                        ));
-                    }
-                }
+                Some('n') => self.goto_page(self.page + 1),
                 Some('p') => self.goto_page(self.page.saturating_sub(1)),
                 Some('g') => self.goto_page(1),
                 Some('G') => self.goto_page(self.doc.page_count),
@@ -1551,7 +1666,7 @@ impl App {
                 pw as i32,
                 ph as i32,
                 stride as i32,
-                wl_shm::Format::Xrgb8888,
+                wl_shm::Format::Argb8888,
                 qh,
                 slot_idx,
             );
@@ -1600,22 +1715,22 @@ impl App {
 
         // Collect selection highlight rectangles for visible pages.
         let mut sel_rects = Vec::new();
-        if let Some(sel) = self.selection {
-            if let Some((pb, ox, oy, _)) = visible_pages.iter().find(|(pb, _, _, _)| pb.page == sel.page) {
-                if let Some(words) = self.doc.cached_page_words(sel.page) {
-                    if !words.is_empty() {
-                        let sz = self.doc.page_size(pb.page);
-                        let lo = sel.anchor.min(sel.focus).min(words.len() - 1);
-                        let hi = sel.anchor.max(sel.focus).min(words.len() - 1);
-                        for w in &words[lo..=hi] {
-                            let sx = *ox + ((w.x_pt / sz.width_pt) * pb.w as f64).round() as i32;
-                            let sy = *oy + ((w.y_pt / sz.height_pt) * pb.h as f64).round() as i32;
-                            let sw = ((w.w_pt / sz.width_pt) * pb.w as f64).round().max(2.0) as i32;
-                            let sh = ((w.h_pt / sz.height_pt) * pb.h as f64).round().max(2.0) as i32;
-                            sel_rects.push((sx, sy, sw, sh));
-                        }
-                    }
-                }
+        if let Some(sel) = self.selection
+            && let Some((pb, ox, oy, _)) = visible_pages
+                .iter()
+                .find(|(pb, _, _, _)| pb.page == sel.page)
+            && let Some(words) = self.doc.cached_page_words(sel.page)
+            && !words.is_empty()
+        {
+            let sz = self.doc.page_size(pb.page);
+            let lo = sel.anchor.min(sel.focus).min(words.len() - 1);
+            let hi = sel.anchor.max(sel.focus).min(words.len() - 1);
+            for w in &words[lo..=hi] {
+                let sx = *ox + ((w.x_pt / sz.width_pt) * pb.w as f64).round() as i32;
+                let sy = *oy + ((w.y_pt / sz.height_pt) * pb.h as f64).round() as i32;
+                let sw = ((w.w_pt / sz.width_pt) * pb.w as f64).round().max(2.0) as i32;
+                let sh = ((w.h_pt / sz.height_pt) * pb.h as f64).round().max(2.0) as i32;
+                sel_rects.push((sx, sy, sw, sh));
             }
         }
 
@@ -1625,14 +1740,20 @@ impl App {
             if elapsed >= HIGHLIGHT_MS {
                 return None;
             }
-            let (pb, ox, oy, _) = visible_pages.iter().find(|(pb, _, _, _)| pb.page == hl.rect.page)?;
+            let (pb, ox, oy, _) = visible_pages
+                .iter()
+                .find(|(pb, _, _, _)| pb.page == hl.rect.page)?;
             let sz = self.doc.page_size(pb.page);
             let frac = 1.0 - (elapsed as f64 / HIGHLIGHT_MS as f64);
             let alpha = (frac * 110.0) as u8;
             let hx = *ox + ((hl.rect.x_pt / sz.width_pt) * pb.w as f64).round() as i32;
             let hy = *oy + ((hl.rect.y_pt / sz.height_pt) * pb.h as f64).round() as i32;
-            let hw = ((hl.rect.w_pt / sz.width_pt) * pb.w as f64).round().max(16.0) as i32;
-            let hh = ((hl.rect.h_pt / sz.height_pt) * pb.h as f64).round().max(12.0) as i32;
+            let hw = ((hl.rect.w_pt / sz.width_pt) * pb.w as f64)
+                .round()
+                .max(16.0) as i32;
+            let hh = ((hl.rect.h_pt / sz.height_pt) * pb.h as f64)
+                .round()
+                .max(12.0) as i32;
             Some((hx, hy, hw, hh, alpha))
         });
 
@@ -1679,6 +1800,9 @@ impl App {
             FitMode::Custom => "Custom",
         };
 
+        let active_bar = self.scroll_hover || self.scroll_grab.is_some();
+        let bar = self.scrollbar(total_h);
+        let scroll_right = self.scroll_right();
         let pixels = self.buffers[slot_idx].mem.as_mut().unwrap().pixels_mut();
         pixels.fill(theme.canvas_bg);
 
@@ -1688,7 +1812,7 @@ impl App {
             let y0 = (*oy).max(clip_y0 as i32);
             let y1 = (*oy + pb.h as i32).min(clip_y1 as i32);
             if y1 > y0 {
-                fill_rect(pixels, pw, ph, *ox, y0, pb.w as i32, y1 - y0, page_bg);
+                fill_rect(pixels, pw, ph, (*ox, y0), (pb.w as i32, y1 - y0), page_bg);
             }
             if let Some((img, _)) = cached {
                 blit_page(
@@ -1697,26 +1821,112 @@ impl App {
             }
         }
 
+        for (pb, ox, oy, _) in &visible_pages {
+            let first = self.search_matches.partition_point(|m| m.page < pb.page);
+            let Some(words) = self.doc.cached_page_words(pb.page) else {
+                continue;
+            };
+            let sz = self.doc.page_size(pb.page);
+            let dx = pb.w as f64 / sz.width_pt;
+            let dy = pb.h as f64 / sz.height_pt;
+            for (idx, hit) in self
+                .search_matches
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take_while(|(_, m)| m.page == pb.page)
+            {
+                let (color, alpha) = if idx == self.search_idx {
+                    (0xff7800, 155)
+                } else {
+                    (0xffdf00, 105)
+                };
+                for (x, y, w, h) in hit.rects(words) {
+                    let x = ox + (x * dx).round() as i32;
+                    let y = oy + (y * dy).round() as i32;
+                    let y0 = y.max(clip_y0 as i32);
+                    let y1 = (y + (h * dy).ceil() as i32).min(clip_y1 as i32);
+                    if y1 > y0 {
+                        blend_rect(
+                            pixels,
+                            pw,
+                            ph,
+                            (x, y0),
+                            ((w * dx).ceil().max(2.0) as i32, y1 - y0),
+                            color,
+                            alpha,
+                        );
+                    }
+                }
+            }
+        }
+
         // Draw text selection highlights.
         for (sx, sy, sw, sh) in sel_rects {
             let y0 = sy.max(clip_y0 as i32);
             let y1 = (sy + sh).min(clip_y1 as i32);
             if y1 > y0 {
-                blend_rect(pixels, pw, ph, sx - 1, y0, sw + 2, y1 - y0, 0x3584E4, 90);
+                blend_rect(
+                    pixels,
+                    pw,
+                    ph,
+                    (sx - 1, y0),
+                    (sw + 2, y1 - y0),
+                    0x3584E4,
+                    90,
+                );
             }
         }
 
         // Draw SyncTeX highlight flash.
-        if let Some((hx, hy, hw, hh, alpha)) = hl_draw {
-            if hy + hh > clip_y0 as i32 && hy < clip_y1 as i32 {
-                blend_rect(pixels, pw, ph, hx - 4, hy - 2, hw + 8, hh + 4, 0xFFCC00, alpha);
-            }
+        if let Some((hx, hy, hw, hh, alpha)) = hl_draw
+            && hy + hh > clip_y0 as i32
+            && hy < clip_y1 as i32
+        {
+            blend_rect(
+                pixels,
+                pw,
+                ph,
+                (hx - 4, hy - 2),
+                (hw + 8, hh + 4),
+                0xFFCC00,
+                alpha,
+            );
+        }
+
+        if let Some(bar) = bar
+            && (active_bar || self.last_scroll.is_some())
+        {
+            let fade = if active_bar {
+                1.0
+            } else {
+                let remaining =
+                    SCROLL_END_MS.saturating_sub(self.last_scroll.unwrap().elapsed().as_millis());
+                (remaining as f64 / (SCROLL_END_MS - SCROLL_HOLD_MS) as f64).min(1.0)
+            };
+            let width = ((if active_bar { 9.0 } else { 5.0 }) * scale).round() as i32;
+            let x = scroll_right - width - (2.0 * scale).round() as i32;
+            let y = clip_y0 as i32 + bar.top;
+            blend_rect(
+                pixels,
+                pw,
+                ph,
+                (x, y),
+                (width, bar.height),
+                0x888888,
+                (210.0 * fade) as u8,
+            );
         }
 
         let titlebar_info = if let Some((msg, _)) = &self.status_msg {
             format!("{msg}  ·  {}/{}", self.page, self.doc.page_count)
         } else if let Some(link) = &self.hovered_link {
-            format!("{}  ·  {}/{}", link.display_label(), self.page, self.doc.page_count)
+            format!(
+                "{}  ·  {}/{}",
+                link.display_label(),
+                self.page,
+                self.doc.page_count
+            )
         } else {
             right_text.clone()
         };
@@ -1726,15 +1936,20 @@ impl App {
             let bar_y = clip_y1 as i32;
             let bar_x = csd_border as i32;
             let bar_w = pw.saturating_sub(csd_border * 2) as i32;
-            fill_rect(pixels, pw, ph, bar_x, bar_y, bar_w, status_h as i32, theme.bar_bg);
             fill_rect(
                 pixels,
                 pw,
                 ph,
-                bar_x,
-                bar_y,
-                bar_w,
-                csd_border.max(1) as i32,
+                (bar_x, bar_y),
+                (bar_w, status_h as i32),
+                theme.bar_bg,
+            );
+            fill_rect(
+                pixels,
+                pw,
+                ph,
+                (bar_x, bar_y),
+                (bar_w, csd_border.max(1) as i32),
                 theme.bar_border,
             );
             let text_y = bar_y + ((status_h as i32) - (self.font.cheight as i32)) / 2;
@@ -1745,13 +1960,19 @@ impl App {
                 theme.bar_fg
             };
             self.font
-                .draw_text(pixels, pw, ph, pad_x, text_y, &left_text, left_color);
+                .draw_text(pixels, pw, ph, (pad_x, text_y), &left_text, left_color);
             if csd_layout.is_none() {
                 let right_w = (right_text.chars().count() * self.font.cwidth) as i32;
                 let right_x =
                     (pw as i32 - csd_border as i32 - right_w - (10.0 * scale) as i32).max(pad_x);
-                self.font
-                    .draw_text(pixels, pw, ph, right_x, text_y, &right_text, theme.bar_muted);
+                self.font.draw_text(
+                    pixels,
+                    pw,
+                    ph,
+                    (right_x, text_y),
+                    &right_text,
+                    theme.bar_muted,
+                );
             }
         }
 
@@ -1831,7 +2052,10 @@ pub fn run(cfg: ViewerConfig) -> Result<(), String> {
         .compositor
         .clone()
         .ok_or("Compositor missing wl_compositor")?;
-    let wm_base = app.wm_base.clone().ok_or("Compositor missing xdg_wm_base")?;
+    let wm_base = app
+        .wm_base
+        .clone()
+        .ok_or("Compositor missing xdg_wm_base")?;
 
     let surface = compositor.create_surface(&qh, ());
     if let Some(vp_mgr) = &app.viewporter {
@@ -1903,6 +2127,15 @@ pub fn run(cfg: ViewerConfig) -> Result<(), String> {
             false
         };
 
+        let fading_scroll = app
+            .last_scroll
+            .is_some_and(|t| t.elapsed().as_millis() >= SCROLL_HOLD_MS);
+        if fading_scroll {
+            app.dirty = true;
+            if app.last_scroll.unwrap().elapsed().as_millis() >= SCROLL_END_MS {
+                app.last_scroll = None;
+            }
+        }
         let animating_hl = if let Some(hl) = &app.highlight {
             if hl.started.elapsed().as_millis() < HIGHLIGHT_MS {
                 app.dirty = true;
@@ -1916,14 +2149,22 @@ pub fn run(cfg: ViewerConfig) -> Result<(), String> {
             false
         };
 
-        if app.status_msg.as_ref().is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(4)) {
+        if app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(4))
+        {
             app.status_msg = None;
             app.dirty = true;
         }
         app.draw_if_needed(&qh);
         let _ = conn.flush();
 
-        let mut timeout_ms = if animating_hl || waiting_resize { 16 } else { 80 };
+        let mut timeout_ms = if fading_scroll || animating_hl || waiting_resize {
+            16
+        } else {
+            80
+        };
         if app.repeat.timeout_ms >= 0 {
             timeout_ms = timeout_ms.min(app.repeat.timeout_ms);
         }
@@ -2122,8 +2363,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 let mut new_max = false;
                 let mut new_fs = false;
                 let mut new_act = false;
-                for c in states.chunks_exact(4) {
-                    let s = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                for c in states.as_chunks::<4>().0 {
+                    let s = u32::from_ne_bytes(*c);
                     if s == xdg_toplevel::State::Maximized as u32 {
                         new_max = true;
                     } else if s == xdg_toplevel::State::Fullscreen as u32 {
@@ -2132,9 +2373,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                         new_act = true;
                     }
                 }
-                if app.maximized != new_max
-                    || app.fullscreen != new_fs
-                    || app.activated != new_act
+                if app.maximized != new_max || app.fullscreen != new_fs || app.activated != new_act
                 {
                     app.maximized = new_max;
                     app.fullscreen = new_fs;
@@ -2166,7 +2405,10 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for App
         _: &QueueHandle<Self>,
     ) {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
-            app.use_csd = matches!(mode, WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide));
+            app.use_csd = matches!(
+                mode,
+                WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide)
+            );
             app.dirty = true;
         }
     }
@@ -2181,12 +2423,13 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            if scale >= 60 && scale != app.scale_120 {
-                app.scale_120 = scale;
-                app.request_current_and_neighbors();
-                app.dirty = true;
-            }
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale >= 60
+            && scale != app.scale_120
+        {
+            app.scale_120 = scale;
+            app.request_current_and_neighbors();
+            app.dirty = true;
         }
     }
 }
@@ -2230,35 +2473,35 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities { capabilities } = event {
-            if let WEnum::Value(caps) = capabilities {
-                if caps.contains(wl_seat::Capability::Keyboard) && app.keyboard.is_none() {
-                    app.keyboard = Some(seat.get_keyboard(qh, ()));
-                } else if !caps.contains(wl_seat::Capability::Keyboard)
-                    && let Some(kbd) = app.keyboard.take()
-                {
-                    app.reset_repeat();
-                    if kbd.version() >= 3 {
-                        kbd.release();
-                    }
+        if let wl_seat::Event::Capabilities { capabilities } = event
+            && let WEnum::Value(caps) = capabilities
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) && app.keyboard.is_none() {
+                app.keyboard = Some(seat.get_keyboard(qh, ()));
+            } else if !caps.contains(wl_seat::Capability::Keyboard)
+                && let Some(kbd) = app.keyboard.take()
+            {
+                app.reset_repeat();
+                if kbd.version() >= 3 {
+                    kbd.release();
                 }
-                if caps.contains(wl_seat::Capability::Pointer) && app.pointer.is_none() {
-                    let ptr = seat.get_pointer(qh, ());
-                    if let Some(mgr) = &app.cursor_shape_mgr {
-                        app.cursor_shape_dev = Some(mgr.get_pointer(&ptr, qh, ()));
-                    }
-                    app.pointer = Some(ptr);
-                } else if !caps.contains(wl_seat::Capability::Pointer)
-                    && let Some(ptr) = app.pointer.take()
-                {
-                    if let Some(dev) = app.cursor_shape_dev.take() {
-                        dev.destroy();
-                    }
-                    if ptr.version() >= 3 {
-                        ptr.release();
-                    }
-                    app.current_cursor = None;
+            }
+            if caps.contains(wl_seat::Capability::Pointer) && app.pointer.is_none() {
+                let ptr = seat.get_pointer(qh, ());
+                if let Some(mgr) = &app.cursor_shape_mgr {
+                    app.cursor_shape_dev = Some(mgr.get_pointer(&ptr, qh, ()));
                 }
+                app.pointer = Some(ptr);
+            } else if !caps.contains(wl_seat::Capability::Pointer)
+                && let Some(ptr) = app.pointer.take()
+            {
+                if let Some(dev) = app.cursor_shape_dev.take() {
+                    dev.destroy();
+                }
+                if ptr.version() >= 3 {
+                    ptr.release();
+                }
+                app.current_cursor = None;
             }
         }
     }
@@ -2347,6 +2590,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 app.pointer_x = surface_x;
                 app.pointer_y = surface_y;
                 app.current_cursor = None;
+                if app.update_scroll_hover().is_some() {
+                    app.set_cursor_shape(CursorShape::Pointer);
+                    return;
+                }
                 let zone = app.hit_test(surface_x, surface_y);
                 let hov = match zone {
                     HitZone::Button(b) => Some(b),
@@ -2356,17 +2603,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     app.hovered_btn = hov;
                     app.dirty = true;
                 }
-                let shape = if zone == HitZone::Client
-                    && app.is_over_cached_word(surface_x, surface_y)
-                {
-                    CursorShape::Text
-                } else {
-                    Self::cursor_for_zone(zone)
-                };
+                let shape =
+                    if zone == HitZone::Client && app.is_over_cached_word(surface_x, surface_y) {
+                        CursorShape::Text
+                    } else {
+                        Self::cursor_for_zone(zone)
+                    };
                 app.set_cursor_shape(shape);
             }
             wl_pointer::Event::Leave { .. } => {
                 app.current_cursor = None;
+                if app.scroll_grab.take().is_some() || app.scroll_hover {
+                    app.scroll_hover = false;
+                    app.last_scroll = Some(Instant::now());
+                    app.dirty = true;
+                }
                 app.axis_source = None;
                 app.pending_axis_x = 0.0;
                 app.pending_axis_y = 0.0;
@@ -2385,6 +2636,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 app.pointer_x = surface_x;
                 app.pointer_y = surface_y;
+                if let Some(grab) = app.scroll_grab {
+                    if let Some(bar) = app.scrollbar(app.doc_layout().1) {
+                        let target = bar.target(app.scroll_pointer_y(), grab);
+                        app.scroll_by(0.0, target - app.scroll_y);
+                    }
+                    return;
+                }
+                if !app.selecting && !app.dragging && app.update_scroll_hover().is_some() {
+                    app.set_cursor_shape(CursorShape::Pointer);
+                    return;
+                }
                 if let Some(layout) = app.menu_layout() {
                     let px = surface_x * app.scale_f();
                     let py = surface_y * app.scale_f();
@@ -2404,25 +2666,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     }
                 }
                 if app.selecting {
-                    let link_click_slop = app.pressed_link.as_ref().is_some_and(|(_, px, py)| {
-                        (surface_x - *px).hypot(surface_y - *py) < 5.0
-                    });
+                    let link_click_slop = app
+                        .pressed_link
+                        .as_ref()
+                        .is_some_and(|(_, px, py)| (surface_x - *px).hypot(surface_y - *py) < 5.0);
                     if !link_click_slop {
-                        if let Some((anchor_page, anchor_idx)) = app.sel_anchor {
-                            if let Some((hit_page, hit_idx)) =
+                        if let Some((anchor_page, anchor_idx)) = app.sel_anchor
+                            && let Some((hit_page, hit_idx)) =
                                 app.hit_test_word(surface_x, surface_y, false)
-                                && hit_page == anchor_page
-                            {
-                                app.sel_dragged = true;
-                                let next = TextSelection {
-                                    page: anchor_page,
-                                    anchor: anchor_idx,
-                                    focus: hit_idx,
-                                };
-                                if app.selection != Some(next) {
-                                    app.selection = Some(next);
-                                    app.dirty = true;
-                                }
+                            && hit_page == anchor_page
+                        {
+                            app.sel_dragged = true;
+                            let next = TextSelection {
+                                page: anchor_page,
+                                anchor: anchor_idx,
+                                focus: hit_idx,
+                            };
+                            if app.selection != Some(next) {
+                                app.selection = Some(next);
+                                app.dirty = true;
                             }
                         }
                         app.set_cursor_shape(CursorShape::Text);
@@ -2504,6 +2766,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     return;
                 }
                 if button == BTN_LEFT {
+                    if !pressed && app.scroll_grab.take().is_some() {
+                        app.last_scroll = Some(Instant::now());
+                        app.dirty = true;
+                        let shape = if app.update_scroll_hover().is_some() {
+                            CursorShape::Pointer
+                        } else {
+                            CursorShape::Default
+                        };
+                        app.set_cursor_shape(shape);
+                        return;
+                    }
+                    if pressed && let Some(bar) = app.update_scroll_hover() {
+                        let y = app.scroll_pointer_y();
+                        let grab = bar.grab(y);
+                        app.scroll_grab = Some(grab);
+                        app.set_cursor_shape(CursorShape::Grabbing);
+                        if y < bar.top as f64 || y > (bar.top + bar.height) as f64 {
+                            app.scroll_by(0.0, bar.target(y, grab) - app.scroll_y);
+                        }
+                        return;
+                    }
                     let zone = app.hit_test(app.pointer_x, app.pointer_y);
                     if let Some(layout) = app.menu_layout() {
                         let px = app.pointer_x * app.scale_f();
@@ -2790,5 +3073,46 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> 
             }
             _ => {}
         }
+    }
+}
+
+#[test]
+fn scroll_thumb_tracks_viewport() {
+    assert_eq!(scroll_thumb(600, 600, 0.0, 1.0), None);
+    assert_eq!(scroll_thumb(600, 1800, 0.0, 1.0), Some((0, 200)));
+    assert_eq!(scroll_thumb(600, 1800, 300.0, 2.0), Some((200, 200)));
+    assert_eq!(scroll_thumb(600, 60000, 29700.0, 2.0), Some((552, 48)));
+}
+
+#[test]
+fn scrollbar_drag_follows_pointer() {
+    let bar = Scrollbar {
+        top: 200,
+        height: 200,
+        travel: 400.0,
+        max_scroll: 600.0,
+    };
+    let grab = bar.grab(225.0);
+    assert_eq!(bar.target(225.0, grab), 300.0);
+    assert_eq!(bar.target(125.0, grab), 150.0);
+    assert_eq!(bar.target(325.0, grab), 450.0);
+    assert_eq!(bar.target(-20.0, grab), 0.0);
+    assert_eq!(bar.target(700.0, grab), 600.0);
+    assert_eq!(bar.grab(500.0), 0.5);
+    for scale in [1.0, 1.25, 2.0] {
+        let (top, height) = scroll_thumb(600, 60000, 0.0, scale).unwrap();
+        let travel = 600.0 - height as f64;
+        let bar = Scrollbar {
+            top,
+            height,
+            travel,
+            max_scroll: 59400.0 / scale,
+        };
+        let grab = bar.grab(5.0 * scale);
+        let target = bar.target(5.0 * scale + travel / 2.0, grab);
+        assert_eq!(
+            scroll_thumb(600, 60000, target, scale),
+            Some(((travel / 2.0).round() as i32, height))
+        );
     }
 }

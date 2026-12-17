@@ -35,7 +35,8 @@ Keys:
   g / G, : or M-g            First / last / goto page
   + / - / Ctrl+Wheel         Zoom in / out
   w or 0 / f                 Fit width / fit page
-  / or C-s, n / N            Search text, next / previous match
+  / or C-s, n / N            Search text, next / previous occurrence
+  Esc                        Cancel prompt or clear search highlights
   i                          Toggle dark/inverted mode
   r                          Reload PDF and SyncTeX (also auto-reloads on change)
   Ctrl+Click                 SyncTeX inverse search -> jump editor to source line

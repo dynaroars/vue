@@ -61,7 +61,6 @@ pub mod keys {
 const XKB_KEYMAP_FORMAT_TEXT_V1: c_uint = 1;
 const XKB_STATE_MODS_EFFECTIVE: c_uint = 1 << 3;
 const XKB_COMPOSE_FEED_ACCEPTED: c_int = 1;
-const XKB_COMPOSE_NOTHING: c_int = 0;
 const XKB_COMPOSE_COMPOSING: c_int = 1;
 const XKB_COMPOSE_COMPOSED: c_int = 2;
 const XKB_COMPOSE_CANCELLED: c_int = 3;
@@ -93,11 +92,7 @@ unsafe extern "C" {
         locked_layout: u32,
     ) -> c_uint;
     fn xkb_state_key_get_one_sym(state: *mut c_void, key: Keycode) -> Keysym;
-    fn xkb_state_mod_index_is_active(
-        state: *mut c_void,
-        idx: ModIndex,
-        comp: c_uint,
-    ) -> c_int;
+    fn xkb_state_mod_index_is_active(state: *mut c_void, idx: ModIndex, comp: c_uint) -> c_int;
 
     fn xkb_keysym_to_utf32(sym: Keysym) -> u32;
     fn xkb_keysym_to_lower(sym: Keysym) -> Keysym;
@@ -180,12 +175,7 @@ impl Xkb {
         }
 
         let keymap = unsafe {
-            xkb_keymap_new_from_string(
-                self.ctx,
-                map as *const c_char,
-                XKB_KEYMAP_FORMAT_TEXT_V1,
-                0,
-            )
+            xkb_keymap_new_from_string(self.ctx, map as *const c_char, XKB_KEYMAP_FORMAT_TEXT_V1, 0)
         };
         unsafe { libc::munmap(map, size) };
 
@@ -257,11 +247,8 @@ impl Xkb {
         let mut mods = 0u8;
         unsafe {
             if self.mod_alt != MOD_INVALID
-                && xkb_state_mod_index_is_active(
-                    self.state,
-                    self.mod_alt,
-                    XKB_STATE_MODS_EFFECTIVE,
-                ) == 1
+                && xkb_state_mod_index_is_active(self.state, self.mod_alt, XKB_STATE_MODS_EFFECTIVE)
+                    == 1
             {
                 mods |= MOD_ALT;
             }
@@ -306,7 +293,7 @@ impl Xkb {
             match xkb_compose_state_get_status(self.compose_state) {
                 XKB_COMPOSE_COMPOSED => xkb_compose_state_get_one_sym(self.compose_state),
                 XKB_COMPOSE_COMPOSING | XKB_COMPOSE_CANCELLED => KEY_NO_SYMBOL,
-                XKB_COMPOSE_NOTHING | _ => sym,
+                _ => sym,
             }
         }
     }

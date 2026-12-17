@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
@@ -49,7 +50,10 @@ impl LinkTarget {
         match self {
             LinkTarget::Uri(u) => u.clone(),
             LinkTarget::GotoPage { page, .. } => format!("-> Page {page}"),
-            LinkTarget::RemoteFile { path, page: Some(p) } => format!("{path} (p.{p})"),
+            LinkTarget::RemoteFile {
+                path,
+                page: Some(p),
+            } => format!("{path} (p.{p})"),
             LinkTarget::RemoteFile { path, page: None } => path.clone(),
             LinkTarget::NamedAction(name) => name.clone(),
         }
@@ -105,7 +109,6 @@ pub struct PdfDoc {
     last_mtime: Option<SystemTime>,
     last_len: u64,
     pending_reload_since: Option<Instant>,
-    pub page_texts: Option<Vec<String>>,
     word_cache: HashMap<usize, Vec<TextWord>>,
     link_cache: HashMap<usize, Vec<PdfLink>>,
 }
@@ -145,7 +148,6 @@ impl PdfDoc {
             last_mtime,
             last_len,
             pending_reload_since: None,
-            page_texts: None,
             word_cache: HashMap::new(),
             link_cache: HashMap::new(),
         })
@@ -160,7 +162,9 @@ impl PdfDoc {
 
     pub fn page_words(&mut self, page: usize) -> &[TextWord] {
         if !self.word_cache.contains_key(&page) {
-            let words = extract_page_words(&self.path, page);
+            let words = extract_words(&self.path, Some(page))
+                .remove(&page)
+                .unwrap_or_default();
             self.word_cache.insert(page, words);
         }
         &self.word_cache[&page]
@@ -261,8 +265,8 @@ impl PdfDoc {
 
     fn insert_cache(&mut self, page: usize, dpi: u32, img: RenderedPage) {
         let k = (page, dpi);
-        if self.cache.contains_key(&k) {
-            self.cache.insert(k, img);
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.cache.entry(k) {
+            e.insert(img);
             return;
         }
         while self.cache.len() >= MAX_CACHE_PAGES {
@@ -288,11 +292,11 @@ impl PdfDoc {
             self.last_len = len;
             self.pending_reload_since = Some(Instant::now());
         }
-        if let Some(since) = self.pending_reload_since {
-            if immediate || since.elapsed() >= Duration::from_millis(150) {
-                self.pending_reload_since = None;
-                return self.reload().is_ok();
-            }
+        if let Some(since) = self.pending_reload_since
+            && (immediate || since.elapsed() >= Duration::from_millis(150))
+        {
+            self.pending_reload_since = None;
+            return self.reload().is_ok();
         }
         false
     }
@@ -305,7 +309,6 @@ impl PdfDoc {
         self.pending_reload_since = None;
         self.cache.clear();
         self.cache_order.clear();
-        self.page_texts = None;
         self.word_cache.clear();
         self.link_cache.clear();
         let (mtime, len) = file_stamp(&self.path);
@@ -315,30 +318,26 @@ impl PdfDoc {
         Ok(())
     }
 
-    /// Search for `query` (case-insensitive) across all pages using `pdftotext`.
-    /// Returns sorted 1-based page numbers containing the query.
-    pub fn search(&mut self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return Vec::new();
+    pub fn search(&mut self, query: &str) -> Vec<SearchMatch> {
+        let query = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let mut hits = Vec::new();
+        if query.is_empty() {
+            return hits;
         }
-        if self.page_texts.is_none() {
-            self.page_texts = Some(extract_page_texts(&self.path));
+        // One Poppler invocation for the document, including pages without text.
+        if self.word_cache.len() < self.page_count {
+            self.word_cache.extend(extract_words(&self.path, None));
         }
-        let Some(texts) = &self.page_texts else {
-            return Vec::new();
-        };
-        texts
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, txt)| {
-                if txt.to_lowercase().contains(&q) {
-                    Some(idx + 1)
-                } else {
-                    None
-                }
-            })
-            .collect()
+        for page in 1..=self.page_count {
+            if let Some(words) = self.cached_page_words(page) {
+                search_words(page, words, &query, &mut hits);
+            }
+        }
+        hits
     }
 }
 
@@ -417,16 +416,24 @@ fn query_pdfinfo(path: &Path) -> Result<(usize, Vec<PageSize>), String> {
             sizes.resize(count, PageSize::default());
             continue;
         }
-        let Some(rest) = line.strip_prefix("Page ") else { continue };
-        let Some((number, field)) = rest.trim_start().split_once(' ') else { continue };
-        let Ok(page) = number.parse::<usize>() else { continue };
-        let Some(size) = page.checked_sub(1).and_then(|i| sizes.get_mut(i)) else { continue };
+        let Some(rest) = line.strip_prefix("Page ") else {
+            continue;
+        };
+        let Some((number, field)) = rest.trim_start().split_once(' ') else {
+            continue;
+        };
+        let Ok(page) = number.parse::<usize>() else {
+            continue;
+        };
+        let Some(size) = page.checked_sub(1).and_then(|i| sizes.get_mut(i)) else {
+            continue;
+        };
         if let Some(value) = field.strip_prefix("size:") {
             *size = parse_page_size(value).ok_or("Invalid PDF page dimensions")?;
-        } else if let Some(value) = field.strip_prefix("rot:") {
-            if matches!(value.trim(), "90" | "270") {
-                std::mem::swap(&mut size.width_pt, &mut size.height_pt);
-            }
+        } else if let Some(value) = field.strip_prefix("rot:")
+            && matches!(value.trim(), "90" | "270")
+        {
+            std::mem::swap(&mut size.width_pt, &mut size.height_pt);
         }
     }
     if sizes.is_empty() {
@@ -458,7 +465,15 @@ fn render_page_ppm(path: &Path, page: usize, dpi: u32) -> Result<RenderedPage, S
     let page_str = page.to_string();
     let dpi_str = dpi.to_string();
     let out = Command::new("pdftoppm")
-        .args(["-r", &dpi_str, "-f", &page_str, "-l", &page_str, "-singlefile"])
+        .args([
+            "-r",
+            &dpi_str,
+            "-f",
+            &page_str,
+            "-l",
+            &page_str,
+            "-singlefile",
+        ])
         .arg(path)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
@@ -529,72 +544,148 @@ fn parse_p6_ppm(data: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if i < data.len() && data[i].is_ascii_whitespace() {
         i += 1;
     }
-    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(3))
-        .filter(|&n| n != 0).ok_or("Invalid PPM dimensions")?;
+    let expected = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(3))
+        .filter(|&n| n != 0)
+        .ok_or("Invalid PPM dimensions")?;
     if data.len() - i < expected {
         return Err("Truncated PPM pixel data".to_string());
     }
     Ok((w, h, data[i..i + expected].to_vec()))
 }
 
-fn extract_page_texts(path: &Path) -> Vec<String> {
-    let out = Command::new("pdftotext")
+pub struct SearchMatch {
+    pub page: usize,
+    first: usize,
+    last: usize,
+    // Poppler gives word boxes. Estimate partial word bounds by character count.
+    start: f64,
+    end: f64,
+}
+
+impl SearchMatch {
+    pub fn rects(&self, words: &[TextWord]) -> impl Iterator<Item = (f64, f64, f64, f64)> {
+        (self.first..=self.last).map(move |i| {
+            let word = &words[i];
+            let start = if i == self.first { self.start } else { 0.0 };
+            let end = if i == self.last { self.end } else { 1.0 };
+            (
+                word.x_pt + start * word.w_pt,
+                word.y_pt,
+                (end - start) * word.w_pt,
+                word.h_pt,
+            )
+        })
+    }
+}
+
+fn search_words(page: usize, words: &[TextWord], query: &str, hits: &mut Vec<SearchMatch>) {
+    let mut text = String::new();
+    let mut offsets = Vec::with_capacity(words.len());
+    for word in words {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        offsets.push(text.len());
+        text.push_str(&word.text.to_lowercase());
+    }
+    for (pos, _) in text.match_indices(query) {
+        let end = pos + query.len();
+        let first = offsets.partition_point(|&x| x <= pos) - 1;
+        let last = offsets.partition_point(|&x| x < end) - 1;
+        let fraction = |i: usize, at: usize| {
+            let limit = offsets.get(i + 1).map_or(text.len(), |x| x - 1);
+            let word = &text[offsets[i]..limit];
+            word[..at - offsets[i]].chars().count() as f64 / word.chars().count() as f64
+        };
+        hits.push(SearchMatch {
+            page,
+            first,
+            last,
+            start: fraction(first, pos),
+            end: fraction(last, end),
+        });
+    }
+}
+
+fn extract_words(path: &Path, page: Option<usize>) -> HashMap<usize, Vec<TextWord>> {
+    let mut cmd = Command::new("pdftotext");
+    cmd.arg("-tsv");
+    if let Some(page) = page {
+        let n = page.to_string();
+        cmd.args(["-f", &n, "-l", &n]);
+    }
+    let Ok(mut child) = cmd
         .arg(path)
         .arg("-")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
+        .spawn()
+    else {
+        return HashMap::new();
     };
-    if !out.status.success() {
-        return Vec::new();
+    let pages = parse_tsv_words(BufReader::new(child.stdout.take().unwrap()));
+    if child.wait().is_ok_and(|status| status.success()) {
+        pages
+    } else {
+        HashMap::new()
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split('\x0c').map(|s| s.to_string()).collect()
 }
 
-fn extract_page_words(path: &Path, page: usize) -> Vec<TextWord> {
-    let p_str = page.to_string();
-    let out = Command::new("pdftotext")
-        .args(["-tsv", "-f", &p_str, "-l", &p_str])
-        .arg(path)
-        .arg("-")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    parse_tsv_words(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn parse_tsv_words(tsv: &str) -> Vec<TextWord> {
-    let mut words = Vec::new();
-    for line in tsv.lines().skip(1) {
+fn parse_tsv_words(mut tsv: impl BufRead) -> HashMap<usize, Vec<TextWord>> {
+    let mut pages = HashMap::<usize, Vec<TextWord>>::new();
+    let mut row = String::new();
+    loop {
+        row.clear();
+        match tsv.read_line(&mut row) {
+            Ok(0) => break,
+            Err(_) => return HashMap::new(),
+            Ok(_) => {}
+        }
+        let line = row.trim_end_matches(['\r', '\n']);
         let mut cols = line.splitn(12, '\t');
         let Some(level) = cols.next() else { continue };
+        let Ok(page) = cols.next().unwrap_or("").parse::<usize>() else {
+            continue;
+        };
+        if level == "1" {
+            pages.entry(page).or_default();
+        }
         if level != "5" {
             continue;
         }
-        let Some(_page) = cols.next() else { continue };
-        let Ok(par) = cols.next().unwrap_or("").parse::<u32>() else { continue };
-        let Ok(block) = cols.next().unwrap_or("").parse::<u32>() else { continue };
-        let Ok(line_num) = cols.next().unwrap_or("").parse::<u32>() else { continue };
-        let Some(_word_num) = cols.next() else { continue };
-        let Ok(left) = cols.next().unwrap_or("").parse::<f64>() else { continue };
-        let Ok(top) = cols.next().unwrap_or("").parse::<f64>() else { continue };
-        let Ok(width) = cols.next().unwrap_or("").parse::<f64>() else { continue };
-        let Ok(height) = cols.next().unwrap_or("").parse::<f64>() else { continue };
+        let Ok(par) = cols.next().unwrap_or("").parse::<u32>() else {
+            continue;
+        };
+        let Ok(block) = cols.next().unwrap_or("").parse::<u32>() else {
+            continue;
+        };
+        let Ok(line_num) = cols.next().unwrap_or("").parse::<u32>() else {
+            continue;
+        };
+        let Some(_word_num) = cols.next() else {
+            continue;
+        };
+        let Ok(left) = cols.next().unwrap_or("").parse::<f64>() else {
+            continue;
+        };
+        let Ok(top) = cols.next().unwrap_or("").parse::<f64>() else {
+            continue;
+        };
+        let Ok(width) = cols.next().unwrap_or("").parse::<f64>() else {
+            continue;
+        };
+        let Ok(height) = cols.next().unwrap_or("").parse::<f64>() else {
+            continue;
+        };
         let Some(_conf) = cols.next() else { continue };
         let Some(text) = cols.next() else { continue };
         if text.is_empty() {
             continue;
         }
-        words.push(TextWord {
+        pages.entry(page).or_default().push(TextWord {
             x_pt: left,
             y_pt: top,
             w_pt: width,
@@ -603,7 +694,7 @@ fn parse_tsv_words(tsv: &str) -> Vec<TextWord> {
             text: text.to_string(),
         });
     }
-    words
+    pages
 }
 
 /// Join selected words in reading order, inserting spaces within a line and newlines across lines.
@@ -805,7 +896,9 @@ unsafe fn cstr_to_string(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
     if s.is_empty() { None } else { Some(s) }
 }
 
@@ -945,7 +1038,10 @@ pub fn extract_page_links(path: &Path, page: usize) -> Vec<PdfLink> {
                                 } else {
                                     None
                                 };
-                                LinkTarget::RemoteFile { path: file, page: p }
+                                LinkTarget::RemoteFile {
+                                    path: file,
+                                    page: p,
+                                }
                             })
                         }
                         POPPLER_ACTION_LAUNCH => {
@@ -1000,10 +1096,32 @@ level\tpage_num\tpar_num\tblock_num\tline_num\tword_num\tleft\ttop\twidth\theigh
 5\t1\t0\t0\t0\t1\t149.16\t114.75\t75.92\t15.29\t100\tWorld
 5\t1\t0\t1\t0\t0\t81.42\t140.00\t40.00\t12.00\t100\tNext
 ";
-        let words = parse_tsv_words(sample);
+        let words = parse_tsv_words(sample.as_bytes()).remove(&1).unwrap();
         assert_eq!(words.len(), 3);
+        let mut hits = Vec::new();
+        search_words(1, &words, "world next", &mut hits);
+        let boxes: Vec<_> = hits[0].rects(&words).collect();
+        assert_eq!(
+            boxes,
+            [(149.16, 114.75, 75.92, 15.29), (81.42, 140.0, 40.0, 12.0)]
+        );
         assert_eq!(join_selected_words(&words, 0, 2), "Hello World\nNext");
         assert_eq!(join_selected_words(&words, 1, 0), "Hello World");
+    }
+
+    #[test]
+    fn searches_occurrences_and_phrases() {
+        let mut doc = PdfDoc::open(PathBuf::from("examples/proposal.pdf")).unwrap();
+        let hits = doc.search("sample   RESEARCH");
+        assert_eq!((hits[0].page, hits[0].first, hits[0].last), (1, 0, 1));
+        assert!(doc.search("the").iter().any(|m| m.page == 2));
+        assert!(doc.search(" ").is_empty());
+        let mut word = doc.page_words(1)[0].clone();
+        word.text = "ĐIỆNđiện".into();
+        let mut hits = Vec::new();
+        search_words(1, &[word], "điện", &mut hits);
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].end, hits[1].start), (0.5, 0.5));
     }
 
     #[test]
@@ -1064,10 +1182,8 @@ trailer << /Root 1 0 R >>\n\
 trailer << /Root 1 0 R >>\n\
 %%EOF\n";
 
-        let path = std::env::temp_dir().join(format!(
-            "vue_named_dest_test_{}.pdf",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("vue_named_dest_test_{}.pdf", std::process::id()));
         fs::write(&path, pdf_bytes).unwrap();
         let links = extract_page_links(&path, 1);
         let _ = fs::remove_file(&path);
@@ -1105,10 +1221,12 @@ trailer << /Root 1 0 R >>\n%%EOF\n";
         assert_eq!(doc.page_size(1).width_pt, 612.0);
         let size = doc.page_size(2);
         assert_eq!((size.width_pt, size.height_pt), (640.0, 320.0));
-        doc.page_texts = Some(vec!["ĐIỆN".into(), "other".into()]);
-        assert_eq!(doc.search("điện"), [1]);
         for missing in [true, false] {
-            if missing { fs::remove_file(&path).unwrap(); } else { fs::write(&path, pdf).unwrap(); }
+            if missing {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::write(&path, pdf).unwrap();
+            }
             doc.request_render(2, 72, true);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !doc.in_flight.is_empty() && Instant::now() < deadline {

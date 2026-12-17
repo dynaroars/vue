@@ -94,11 +94,11 @@ impl SyncTex {
             }
 
             if let Some(rest) = line.strip_prefix("Input:") {
-                if let Some((tag_s, path_s)) = rest.split_once(':') {
-                    if let Ok(tag) = tag_s.parse::<u32>() {
-                        let resolved = resolve_input_path(&pdf_dir, path_s);
-                        inputs.insert(tag, resolved);
-                    }
+                if let Some((tag_s, path_s)) = rest.split_once(':')
+                    && let Ok(tag) = tag_s.parse::<u32>()
+                {
+                    let resolved = resolve_input_path(&pdf_dir, path_s);
+                    inputs.insert(tag, resolved);
                 }
                 continue;
             }
@@ -328,13 +328,7 @@ fn resolve_input_path(pdf_dir: &Path, raw: &str) -> PathBuf {
     fs::canonicalize(&joined).unwrap_or(joined)
 }
 
-fn parse_node(
-    rest: &str,
-    kind: NodeKind,
-    x_off: f64,
-    y_off: f64,
-    scale: f64,
-) -> Option<SyncNode> {
+fn parse_node(rest: &str, kind: NodeKind, x_off: f64, y_off: f64, scale: f64) -> Option<SyncNode> {
     // Format: `<tag>,<line>[,<col>]:<x>,<y>[:<w>,<h>,<d>]`
     let mut parts = rest.split(':');
     let head = parts.next()?;
@@ -351,9 +345,18 @@ fn parse_node(
 
     let (w_raw, h_raw, d_raw) = if let Some(d_str) = dims {
         let mut d_it = d_str.split(',');
-        let w = d_it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-        let h = d_it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-        let d = d_it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let w = d_it
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let h = d_it
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let d = d_it
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
         (w, h, d)
     } else {
         (0.0, 0.0, 0.0)

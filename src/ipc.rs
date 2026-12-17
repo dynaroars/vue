@@ -25,7 +25,9 @@ impl IpcServer {
         let sock_path = socket_path_for_pdf(pdf_path);
         let listener = bind_socket(&sock_path)
             .map_err(|e| format!("Failed to bind IPC socket {}: {e}", sock_path.display()))?;
-        let inode = fs::symlink_metadata(&sock_path).map_err(|e| e.to_string())?.ino();
+        let inode = fs::symlink_metadata(&sock_path)
+            .map_err(|e| e.to_string())?
+            .ino();
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("Failed to set IPC socket nonblocking: {e}"))?;
@@ -69,7 +71,8 @@ fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
             let meta = fs::symlink_metadata(path)?;
             if !meta.file_type().is_socket()
-                || !UnixStream::connect(path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+                || !UnixStream::connect(path)
+                    .is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
             {
                 return Err(e);
             }
