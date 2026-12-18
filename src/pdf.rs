@@ -809,6 +809,7 @@ const POPPLER_DEST_FITBH: c_int = 7;
 const POPPLER_DEST_NAMED: c_int = 9;
 
 struct PopplerGlib {
+    _library: libloading::Library,
     document_new_from_file: unsafe extern "C" fn(
         uri: *const c_char,
         password: *const c_char,
@@ -831,62 +832,23 @@ struct PopplerGlib {
     g_free: unsafe extern "C" fn(mem: *mut c_void),
 }
 
-// Function pointers loaded from a process-lifetime dlopen handle are safe to share across threads.
-unsafe impl Sync for PopplerGlib {}
-unsafe impl Send for PopplerGlib {}
-
 fn poppler_glib() -> Option<&'static PopplerGlib> {
     static LIB: OnceLock<Option<PopplerGlib>> = OnceLock::new();
     LIB.get_or_init(|| unsafe {
-        let handle = libc::dlopen(
-            c"libpoppler-glib.so.8".as_ptr(),
-            libc::RTLD_LAZY | libc::RTLD_LOCAL,
-        );
-        if handle.is_null() {
-            return None;
-        }
-        macro_rules! load_sym {
-            ($name:literal, $ty:ty) => {{
-                let ptr = libc::dlsym(handle, $name.as_ptr());
-                if ptr.is_null() {
-                    return None;
-                }
-                std::mem::transmute::<*mut c_void, $ty>(ptr)
-            }};
-        }
+        let library = libloading::Library::new("libpoppler-glib.so.8").ok()?;
         Some(PopplerGlib {
-            document_new_from_file: load_sym!(
-                c"poppler_document_new_from_file",
-                unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_void) -> *mut c_void
-            ),
-            document_get_page: load_sym!(
-                c"poppler_document_get_page",
-                unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void
-            ),
-            document_find_dest: load_sym!(
-                c"poppler_document_find_dest",
-                unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut PopplerDest
-            ),
-            page_get_size: load_sym!(
-                c"poppler_page_get_size",
-                unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64)
-            ),
-            page_get_link_mapping: load_sym!(
-                c"poppler_page_get_link_mapping",
-                unsafe extern "C" fn(*mut c_void) -> *mut GList
-            ),
-            page_free_link_mapping: load_sym!(
-                c"poppler_page_free_link_mapping",
-                unsafe extern "C" fn(*mut GList)
-            ),
-            dest_free: load_sym!(c"poppler_dest_free", unsafe extern "C" fn(*mut PopplerDest)),
-            g_object_unref: load_sym!(c"g_object_unref", unsafe extern "C" fn(*mut c_void)),
-            g_error_free: load_sym!(c"g_error_free", unsafe extern "C" fn(*mut c_void)),
-            g_filename_to_uri: load_sym!(
-                c"g_filename_to_uri",
-                unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_void) -> *mut c_char
-            ),
-            g_free: load_sym!(c"g_free", unsafe extern "C" fn(*mut c_void)),
+            document_new_from_file: *library.get(b"poppler_document_new_from_file\0").ok()?,
+            document_get_page: *library.get(b"poppler_document_get_page\0").ok()?,
+            document_find_dest: *library.get(b"poppler_document_find_dest\0").ok()?,
+            page_get_size: *library.get(b"poppler_page_get_size\0").ok()?,
+            page_get_link_mapping: *library.get(b"poppler_page_get_link_mapping\0").ok()?,
+            page_free_link_mapping: *library.get(b"poppler_page_free_link_mapping\0").ok()?,
+            dest_free: *library.get(b"poppler_dest_free\0").ok()?,
+            g_object_unref: *library.get(b"g_object_unref\0").ok()?,
+            g_error_free: *library.get(b"g_error_free\0").ok()?,
+            g_filename_to_uri: *library.get(b"g_filename_to_uri\0").ok()?,
+            g_free: *library.get(b"g_free\0").ok()?,
+            _library: library,
         })
     })
     .as_ref()
