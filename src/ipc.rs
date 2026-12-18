@@ -164,6 +164,16 @@ mod tests {
         assert!(bind_socket(&path).is_err());
         assert!(UnixStream::connect(&path).is_ok());
         drop(listener);
+        // A concurrently spawned process can hold the listener until exec.
+        // Check the stale-socket precondition before exercising bind_socket.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while UnixStream::connect(&path).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener still active"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop(bind_socket(&path).unwrap());
         fs::remove_file(path).unwrap();
     }

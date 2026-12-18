@@ -3,7 +3,6 @@ mod pdf;
 mod render;
 mod synctex;
 mod wayland;
-#[allow(dead_code)]
 mod xkb;
 
 use std::env;
@@ -13,13 +12,13 @@ use std::process;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn print_usage() {
-    eprintln!(
+fn usage() -> String {
+    format!(
         "\
 vue {VERSION} — minimal Wayland PDF viewer with built-in SyncTeX
 
 Usage:
-  vue [OPTIONS] <file.pdf>
+  vue [OPTIONS] [--] <file.pdf>
 
 Options:
   --sync <file>:<line>       Forward-search to source file and line via SyncTeX
@@ -39,9 +38,10 @@ Keys:
   Esc                        Cancel prompt or clear search highlights
   i                          Toggle dark/inverted mode
   r                          Reload PDF and SyncTeX (also auto-reloads on change)
-  Ctrl+Click                 SyncTeX inverse search -> jump editor to source line
+  Click                      Follow an internal PDF link
+  Ctrl+Click                 Open an external link or jump to source via SyncTeX
   q / C-q                    Quit"
-    );
+    )
 }
 
 fn parse_sync_arg(s: &str) -> Option<(PathBuf, usize)> {
@@ -61,10 +61,18 @@ fn main() {
     let mut synctex_editor: Option<String> = None;
     let mut invert = false;
 
+    let mut options = true;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" if options => options = false,
+            path if !options || !path.starts_with('-') || path == "-" => {
+                if pdf_path.replace(PathBuf::from(path)).is_some() {
+                    eprintln!("vue: expected one PDF");
+                    process::exit(1);
+                }
+            }
             "-h" | "--help" => {
-                print_usage();
+                println!("{}", usage());
                 return;
             }
             "-v" | "--version" => {
@@ -99,18 +107,15 @@ fn main() {
                 };
                 synctex_editor = Some(val);
             }
-            other if other.starts_with('-') => {
+            other => {
                 eprintln!("vue: unknown option '{other}'");
                 process::exit(1);
-            }
-            path => {
-                pdf_path = Some(PathBuf::from(path));
             }
         }
     }
 
     let Some(raw_pdf) = pdf_path else {
-        print_usage();
+        eprintln!("{}", usage());
         process::exit(1);
     };
 

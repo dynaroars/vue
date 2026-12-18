@@ -312,6 +312,25 @@ pub struct App {
     jump_forward: Vec<(usize, f64)>,
 }
 
+fn launch(command: &mut Command) -> std::io::Result<()> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn link_enabled(link: &LinkTarget, mods: u8) -> bool {
+    match link {
+        LinkTarget::Uri(_) | LinkTarget::RemoteFile { .. } => mods == MOD_CTRL,
+        LinkTarget::GotoPage { .. } | LinkTarget::NamedAction(_) => mods == 0,
+    }
+}
+
 impl App {
     fn new(cfg: ViewerConfig) -> Result<Self, String> {
         let doc = PdfDoc::open(cfg.pdf_path.clone())?;
@@ -1166,45 +1185,14 @@ impl App {
 
     fn open_link(&mut self, target: LinkTarget) {
         match target {
-            LinkTarget::Uri(uri) => {
-                match Command::new("xdg-open")
-                    .arg(&uri)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(_) => self.set_status(format!("Opening {uri}")),
-                    Err(e) => self.set_status(format!("Failed to open link: {e}")),
-                }
+            LinkTarget::Uri(uri) => self.open_external(Path::new(&uri)),
+            LinkTarget::RemoteFile { path, .. } => {
+                let dir = self.doc.path.parent().unwrap_or(Path::new("."));
+                self.open_external(&dir.join(path));
             }
             LinkTarget::GotoPage { page, y_pt } => {
                 self.goto_page_at(page, y_pt, true);
                 self.set_status(format!("-> Page {}", self.page));
-            }
-            LinkTarget::RemoteFile { path, .. } => {
-                let resolved = {
-                    let p = Path::new(&path);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        self.doc
-                            .path
-                            .parent()
-                            .map(|dir| dir.join(p))
-                            .unwrap_or_else(|| p.to_path_buf())
-                    }
-                };
-                match Command::new("xdg-open")
-                    .arg(&resolved)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(_) => self.set_status(format!("Opening {path}")),
-                    Err(e) => self.set_status(format!("Failed to open {path}: {e}")),
-                }
             }
             LinkTarget::NamedAction(name) => match name.as_str() {
                 "NextPage" => self.goto_page(self.page + 1),
@@ -1215,6 +1203,13 @@ impl App {
                 "GoForward" => self.jump_history_forward(),
                 _ => self.set_status(format!("Unsupported action: {name}")),
             },
+        }
+    }
+
+    fn open_external(&mut self, path: &Path) {
+        match launch(Command::new("xdg-open").arg(path)) {
+            Ok(()) => self.set_status(format!("Opening {}", path.display())),
+            Err(e) => self.set_status(format!("Failed to open link: {e}")),
         }
     }
 
@@ -1360,12 +1355,10 @@ impl App {
             let cmd_str = tpl
                 .replace("%f", &inv.file.to_string_lossy())
                 .replace("%l", &inv.line.to_string());
-            let _ = Command::new("sh")
-                .args(["-c", &cmd_str])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            if let Err(e) = launch(Command::new("sh").args(["-c", &cmd_str])) {
+                self.set_status(format!("Failed to launch editor: {e}"));
+                return;
+            }
             sent = true;
         }
 
@@ -1767,14 +1760,21 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "vue".into());
 
+        let hover = self.hovered_link.as_ref().map(|link| {
+            if link_enabled(link, MOD_CTRL) {
+                format!("Ctrl+click  {}", link.display_label())
+            } else {
+                link.display_label()
+            }
+        });
         let left_text = match self.prompt {
             PromptMode::Search => format!("/{}_", self.prompt_buf),
             PromptMode::GotoPage => format!("Goto page: {}_", self.prompt_buf),
             PromptMode::None => {
                 if let Some((msg, _)) = &self.status_msg {
                     msg.clone()
-                } else if let Some(link) = &self.hovered_link {
-                    link.display_label()
+                } else if let Some(link) = &hover {
+                    link.clone()
                 } else {
                     fname.clone()
                 }
@@ -1920,13 +1920,8 @@ impl App {
 
         let titlebar_info = if let Some((msg, _)) = &self.status_msg {
             format!("{msg}  ·  {}/{}", self.page, self.doc.page_count)
-        } else if let Some(link) = &self.hovered_link {
-            format!(
-                "{}  ·  {}/{}",
-                link.display_label(),
-                self.page,
-                self.doc.page_count
-            )
+        } else if let Some(link) = &hover {
+            format!("{link}  ·  {}/{}", self.page, self.doc.page_count)
         } else {
             right_text.clone()
         };
@@ -2612,6 +2607,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 app.set_cursor_shape(shape);
             }
             wl_pointer::Event::Leave { .. } => {
+                app.pressed_link = None;
                 app.current_cursor = None;
                 if app.scroll_grab.take().is_some() || app.scroll_hover {
                     app.scroll_hover = false;
@@ -2665,12 +2661,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         app.dirty = true;
                     }
                 }
+                if app
+                    .pressed_link
+                    .as_ref()
+                    .is_some_and(|(_, x, y)| (surface_x - x).hypot(surface_y - y) >= 5.0)
+                {
+                    app.pressed_link = None;
+                }
                 if app.selecting {
-                    let link_click_slop = app
-                        .pressed_link
-                        .as_ref()
-                        .is_some_and(|(_, px, py)| (surface_x - *px).hypot(surface_y - *py) < 5.0);
-                    if !link_click_slop {
+                    if app.pressed_link.is_none() {
                         if let Some((anchor_page, anchor_idx)) = app.sel_anchor
                             && let Some((hit_page, hit_idx)) =
                                 app.hit_test_word(surface_x, surface_y, false)
@@ -2839,14 +2838,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             HitZone::Client => {}
                         }
                         let (px, py) = (app.pointer_x, app.pointer_y);
-                        app.pressed_link = None;
-                        if (app.xkb.mods & MOD_CTRL) != 0 {
+                        app.pressed_link = app
+                            .hit_test_link(px, py)
+                            .filter(|target| link_enabled(target, app.xkb.mods))
+                            .map(|target| (target, px, py));
+                        if app.xkb.mods == MOD_CTRL && app.pressed_link.is_none() {
                             app.handle_inverse_click(px, py);
                         } else {
-                            let link_hit = app.hit_test_link(px, py);
-                            if let Some(target) = link_hit {
-                                app.pressed_link = Some((target, px, py));
-                            }
                             if let Some((page, word_idx)) = app.hit_test_word(px, py, true) {
                                 let now = Instant::now();
                                 let is_dbl = app.pressed_link.is_none()
@@ -2929,7 +2927,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         }
                         if let Some((target, press_x, press_y)) = app.pressed_link.take() {
                             let dist = (app.pointer_x - press_x).hypot(app.pointer_y - press_y);
-                            if !was_sel_dragged && dist < 5.0 {
+                            if !was_sel_dragged
+                                && dist < 5.0
+                                && zone == HitZone::Client
+                                && link_enabled(&target, app.xkb.mods)
+                                && app.hit_test_link(app.pointer_x, app.pointer_y).as_ref()
+                                    == Some(&target)
+                            {
                                 app.last_text_click = None;
                                 app.open_link(target);
                             }
@@ -3114,5 +3118,31 @@ fn scrollbar_drag_follows_pointer() {
             scroll_thumb(600, 60000, target, scale),
             Some(((travel / 2.0).round() as i32, height))
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_external_links_require_ctrl() {
+        for link in [
+            LinkTarget::Uri("https://example.org".into()),
+            LinkTarget::RemoteFile {
+                path: "other.pdf".into(),
+                page: None,
+            },
+        ] {
+            assert!(!link_enabled(&link, 0));
+            assert!(link_enabled(&link, MOD_CTRL));
+            assert!(!link_enabled(&link, MOD_SHIFT));
+        }
+        let page = LinkTarget::GotoPage {
+            page: 2,
+            y_pt: None,
+        };
+        assert!(link_enabled(&page, 0));
+        assert!(!link_enabled(&page, MOD_CTRL));
     }
 }

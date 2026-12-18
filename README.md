@@ -12,15 +12,18 @@ Requires `libxkbcommon`, `poppler-utils` (`pdftoppm`, `pdfinfo`, `pdftotext`), a
 
 Installs `~/.local/bin/vue`, `~/.local/share/applications/vue.desktop`, and `~/.local/share/icons/hicolor/256x256/apps/vue.png`.
 
+Run `vue [--] FILE.pdf` to open a document.
+Use `-h` or `--help` for options and `-v` or `--version` for the version.
+
 ## Features
 
 - **Fast & minimal:** Direct Wayland `wl_shm` rendering with HiDPI fractional scaling and client-side decoration fallback
-- **Auto-reload on change:** Watches the PDF on disk and reloads seamlessly without losing page or zoom
+- **Auto-reload on change:** Keeps the page and zoom when the PDF changes on disk
 - **Built-in SyncTeX (zero `synctex` CLI required):**
   - **Forward search:** `vue --sync file.tex:42 doc.pdf` jumps an existing `vue` window to the target page and flashes a highlight over the line
-  - **Inverse search:** `Ctrl+Click` anywhere on a PDF page jumps the linked `vmacs` instance (or `--synctex-editor` command) straight to the source `.tex` line
+  - **Inverse search:** `Ctrl+click` away from external links jumps the linked `vmacs` instance (or `--synctex-editor` command) straight to the source `.tex` line
 - **Single-instance per PDF:** Re-running `vue doc.pdf` or `vue --sync ... doc.pdf` talks to the already-open window over a Unix socket instead of spawning duplicates
-- **Clickable PDF links:** External URLs open via `xdg-open`, internal links jump to the target page/offset with back/forward history (`Alt+Left` / `Alt+Right` or mouse side buttons), and hovered links preview in the status bar
+- **Clickable PDF links:** `Ctrl+click` opens external URLs and files via `xdg-open`, internal links jump to the target page/offset with back/forward history (`Alt+Left` / `Alt+Right` or mouse side buttons), and hovered links preview in the status bar
 - **Async page prefetching, dark/invert mode (`i`), and text search (`/` or `C-s`)**
 - Search highlights the current match in orange and other matches in yellow.
 - Move the pointer to the right edge to reveal the scrollbar.
@@ -40,7 +43,7 @@ Installs `~/.local/bin/vue`, `~/.local/share/applications/vue.desktop`, and `~/.
 | `Esc` | Cancel the prompt or clear search highlights |
 | `i` | Toggle dark/inverted mode |
 | `r` | Reload PDF and SyncTeX |
-| `Click` on link | Open external URL (`xdg-open`) or jump to internal PDF destination |
+| `Click` on link | Follow an internal PDF destination |
 | `Alt+Left` / `Alt+Right` | Jump back / forward in link history (also mouse back/forward buttons) |
-| `Ctrl+Click` | SyncTeX inverse search -> jump to source line |
+| `Ctrl+click` | Open an external URL or file, or jump to the source line elsewhere on the page |
 | `q` / `C-q` | Quit |

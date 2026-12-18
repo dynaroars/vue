@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
 pub type Keysym = u32;
@@ -12,15 +12,12 @@ pub const MOD_SHIFT: u8 = 1 << 0;
 pub const MOD_CTRL: u8 = 1 << 1;
 pub const MOD_ALT: u8 = 1 << 2;
 
-// Common XKB keysyms needed for terminal input encoding.
+// Keysyms used by the viewer.
 pub mod keys {
     use super::Keysym;
     pub const BACKSPACE: Keysym = 0xff08;
-    pub const TAB: Keysym = 0xff09;
     pub const RETURN: Keysym = 0xff0d;
     pub const ESCAPE: Keysym = 0xff1b;
-    pub const DELETE: Keysym = 0xffff;
-    pub const ISO_LEFT_TAB: Keysym = 0xfe20;
 
     pub const HOME: Keysym = 0xff50;
     pub const LEFT: Keysym = 0xff51;
@@ -30,32 +27,10 @@ pub mod keys {
     pub const PAGE_UP: Keysym = 0xff55;
     pub const PAGE_DOWN: Keysym = 0xff56;
     pub const END: Keysym = 0xff57;
-    pub const INSERT: Keysym = 0xff63;
 
-    pub const F1: Keysym = 0xffbe;
-    pub const F2: Keysym = 0xffbf;
-    pub const F3: Keysym = 0xffc0;
-    pub const F4: Keysym = 0xffc1;
-    pub const F5: Keysym = 0xffc2;
-    pub const F6: Keysym = 0xffc3;
-    pub const F7: Keysym = 0xffc4;
-    pub const F8: Keysym = 0xffc5;
-    pub const F9: Keysym = 0xffc6;
-    pub const F10: Keysym = 0xffc7;
     pub const F11: Keysym = 0xffc8;
-    pub const F12: Keysym = 0xffc9;
 
     pub const KP_ENTER: Keysym = 0xff8d;
-    pub const KP_HOME: Keysym = 0xff95;
-    pub const KP_LEFT: Keysym = 0xff96;
-    pub const KP_UP: Keysym = 0xff97;
-    pub const KP_RIGHT: Keysym = 0xff98;
-    pub const KP_DOWN: Keysym = 0xff99;
-    pub const KP_PAGE_UP: Keysym = 0xff9a;
-    pub const KP_PAGE_DOWN: Keysym = 0xff9b;
-    pub const KP_END: Keysym = 0xff9c;
-    pub const KP_INSERT: Keysym = 0xff9e;
-    pub const KP_DELETE: Keysym = 0xff9f;
 }
 
 const XKB_KEYMAP_FORMAT_TEXT_V1: c_uint = 1;
@@ -95,8 +70,6 @@ unsafe extern "C" {
     fn xkb_state_mod_index_is_active(state: *mut c_void, idx: ModIndex, comp: c_uint) -> c_int;
 
     fn xkb_keysym_to_utf32(sym: Keysym) -> u32;
-    fn xkb_keysym_to_lower(sym: Keysym) -> Keysym;
-    fn xkb_keysym_from_name(name: *const c_char, flags: c_uint) -> Keysym;
 
     fn xkb_compose_table_new_from_locale(
         ctx: *mut c_void,
@@ -110,17 +83,6 @@ unsafe extern "C" {
     fn xkb_compose_state_feed(state: *mut c_void, sym: Keysym) -> c_int;
     fn xkb_compose_state_get_status(state: *mut c_void) -> c_int;
     fn xkb_compose_state_get_one_sym(state: *mut c_void) -> Keysym;
-}
-
-pub fn keysym_from_name(name: &str) -> Keysym {
-    let Ok(cstr) = CString::new(name) else {
-        return KEY_NO_SYMBOL;
-    };
-    unsafe { xkb_keysym_from_name(cstr.as_ptr(), 0) }
-}
-
-pub fn keysym_to_lower(sym: Keysym) -> Keysym {
-    unsafe { xkb_keysym_to_lower(sym) }
 }
 
 pub fn keysym_to_char(sym: Keysym) -> Option<char> {
@@ -327,6 +289,3 @@ impl Drop for Xkb {
         }
     }
 }
-
-// Keep unused CStr warning away if not referenced directly.
-const _: Option<&CStr> = None;
